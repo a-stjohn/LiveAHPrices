@@ -15,6 +15,14 @@ Prices come from two sources, and the tooltip uses whichever is newer:
 | **live** | Whenever you search the AH in game. Results are saved automatically, with no extra buttons | Nothing |
 | **API** | Blizzard publishes a new snapshot about once an hour. `companion/ah_sync.py` writes it to `Data/PriceData.lua`, and the game loads it at login or `/reload` | Python + a free Battle.net API client |
 
+When you hover a stack (bags, bank, guild bank, mail, loot, trade), the prices are for the **whole stack**. Hold **Shift** to see the price of one item:
+
+```
+AH min (x20)        90s              AH min (each)       4s 50c
+AH market (x20)     92s       ⇧      AH market (each)    4s 60c
+100 listed · live just now · Shift: each
+```
+
 *min* is the cheapest buyout per unit. *market* is the average unit price of the cheapest 15% of listed units, which a single cheap troll listing can't skew much.
 
 ## Install (clone straight into AddOns)

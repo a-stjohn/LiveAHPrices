@@ -82,6 +82,32 @@ function newTooltip() local tt = { lines = {} }
   function tt:AddLine(l) self.lines[#self.lines+1] = l end
   return tt end
 function hover(id) local tt = newTooltip(); tooltipHook(tt, { id = id }); return table.concat(tt.lines, "\n") end
+-- stack-size support: bag 0 slot 1 holds 20 Peacebloom, slot 2 holds 1
+shift = false
+function IsShiftKeyDown() return shift end
+C_Container = { GetContainerItemInfo = function(bag, slot)
+  if bag == 0 and slot == 1 then return { stackCount = 20 } end
+  if bag == 0 and slot == 2 then return { stackCount = 1 } end end }
+refreshes = 0
+-- retail-style tooltip that remembers its getter (SetBagItem -> "GetBagItem", bag, slot)
+function bagTooltip(id, getterName, ...)
+  local tt = newTooltip(); tt.shown = true
+  tt.info = { getterName = getterName, getterArgs = { ... } }
+  function tt:GetPrimaryTooltipInfo() return self.info end
+  function tt:IsShown() return self.shown end
+  function tt:RefreshData() refreshes = refreshes + 1; self.lines = {}; tooltipHook(self, { id = id }) end
+  tooltipHook(tt, { id = id })
+  return tt
+end
+function text(tt) return table.concat(tt.lines, "\n") end
+-- tooltip with no getter info, owned by a bag-slot button (fallback path)
+function ownedTooltip(id, bag, slot)
+  local tt = newTooltip()
+  local owner = { GetBagID = function() return bag end, GetID = function() return slot end }
+  function tt:GetOwner() return owner end
+  tooltipHook(tt, { id = id })
+  return text(tt)
+end
 """
 
 
@@ -113,6 +139,38 @@ def test_lua(price_lua: str):
     assert "AH min | 0g04s50c" in t and "live just now" in t
     # 15 units: 10@450 + 5@480 = 6900/15 = 460
     assert "AH market | 0g04s60c" in t
+
+    # stacks: total by default, unit price while Shift is held
+    g = lua.globals()
+    tt = g.bagTooltip(2447, "GetBagItem", 0, 1)
+    t = g.text(tt)
+    print("--- tooltip 2447, stack of 20\n" + t)
+    # 20 x 450 = 9000 = 90s; 20 x 460 = 9200 = 92s
+    assert "AH min (x20) | 0g90s00c" in t and "AH market (x20) | 0g92s00c" in t, t
+    assert "Shift: each" in t, t
+    g.shift = True
+    fire("MODIFIER_STATE_CHANGED", "LSHIFT", 1)
+    t = g.text(tt)
+    print("--- same tooltip, Shift held\n" + t)
+    assert g.refreshes == 1, "Shift should refresh the open tooltip"
+    assert "AH min (each) | 0g04s50c" in t and "AH market (each) | 0g04s60c" in t and "Shift" not in t, t
+    g.shift = False
+    fire("MODIFIER_STATE_CHANGED", "LSHIFT", 0)
+    assert "AH min (x20) | 0g90s00c" in g.text(tt) and g.refreshes == 2
+    fire("MODIFIER_STATE_CHANGED", "LCTRL", 1)
+    assert g.refreshes == 2, "only Shift triggers a refresh"
+    tt.shown = False
+    fire("MODIFIER_STATE_CHANGED", "LSHIFT", 1)
+    assert g.refreshes == 2, "hidden tooltip is not refreshed"
+    # single item in a bag slot, unknown getter (merchant), and owner-button fallback
+    t = g.text(g.bagTooltip(2447, "GetBagItem", 0, 2))
+    assert "AH min | 0g04s50c" in t and "Shift" not in t, t
+    t = g.text(g.bagTooltip(2447, "GetMerchantItem", 3))
+    assert "AH min | 0g04s50c" in t, t
+    t = g.ownedTooltip(2447, 0, 1)
+    assert "AH min (x20) | 0g90s00c" in t, t
+    t = g.text(g.bagTooltip(2447, "GetBagItem", 9, 9))   # empty/unknown slot
+    assert "AH min | 0g04s50c" in t, t
 
     # live search with zero listings
     fire("ITEM_SEARCH_RESULTS_UPDATED", lua.table_from({"itemID": 4306}))

@@ -140,16 +140,92 @@ function LiveAHPrices_GetPrice(itemID)
     return best
 end
 
+-- How many items are in the stack the tooltip is showing (1 when unknown).
+-- Blizzard's Set*Item tooltip calls record a getter name + args (e.g. "GetBagItem", bag, slot),
+-- which works for Blizzard bags and for bag addons like Bagnon that use SetBagItem.
+local STACK_GETTERS = {
+    GetBagItem = function(bag, slot)
+        local info = C_Container and C_Container.GetContainerItemInfo(bag, slot)
+        return info and info.stackCount
+    end,
+    GetInventoryItem   = function(unit, slot) return GetInventoryItemCount(unit, slot) end,
+    GetGuildBankItem   = function(tab, slot) return (select(2, GetGuildBankItemInfo(tab, slot))) end,
+    GetLootItem        = function(slot) return (select(3, GetLootSlotInfo(slot))) end,
+    GetInboxItem       = function(index, attach) return (select(4, GetInboxItem(index, attach))) end,
+    GetSendMailItem    = function(index) return (select(4, GetSendMailItem(index))) end,
+    GetTradePlayerItem = function(index) return (select(3, GetTradePlayerItemInfo(index))) end,
+    GetTradeTargetItem = function(index) return (select(3, GetTradeTargetItemInfo(index))) end,
+}
+
+local function ValidCount(n)
+    if n == nil or IsSecret(n) or type(n) ~= "number" or n < 1 then return nil end
+    return math.floor(n)
+end
+
+local function GetStackCount(tooltip)
+    local info = tooltip.processingInfo
+    if not info and tooltip.GetPrimaryTooltipInfo then
+        local ok, res = pcall(tooltip.GetPrimaryTooltipInfo, tooltip)
+        if ok then info = res end
+    end
+    if type(info) == "table" and info.getterName then
+        local getter = STACK_GETTERS[info.getterName]
+        if not getter then return 1 end            -- AH rows, merchant, chat links...: price one item
+        local ok, n = pcall(getter, unpack(info.getterArgs or {}))
+        return ok and ValidCount(n) or 1
+    end
+    -- No getter info: fall back to a bag-slot button owning the tooltip.
+    local owner = tooltip.GetOwner and tooltip:GetOwner()
+    local getBag = owner and (owner.GetBagID or owner.GetBag)   -- Blizzard / Bagnon item buttons
+    if getBag and owner.GetID and C_Container then
+        local ok, n = pcall(function()
+            local i = C_Container.GetContainerItemInfo(getBag(owner), owner:GetID())
+            return i and i.stackCount
+        end)
+        return ok and ValidCount(n) or 1
+    end
+    return 1
+end
+
+local shiftTooltip   -- last tooltip that showed a stack total, refreshed when Shift is pressed/released
+
 local function AddPriceLines(tooltip, itemID)
+    if shiftTooltip == tooltip then shiftTooltip = nil end
     local p = LiveAHPrices_GetPrice(itemID)
     if not p then return end
     if p.qty == 0 then
         tooltip:AddDoubleLine("AH", "none listed (" .. p.source .. ", " .. Ago(p.at) .. ")", 0.2, 1, 0.6, 0.6, 0.6, 0.6)
         return
     end
-    tooltip:AddDoubleLine("AH min", Money(p.min), 0.2, 1, 0.6, 1, 1, 1)
-    tooltip:AddDoubleLine("AH market", Money(p.market), 0.2, 1, 0.6, 1, 1, 1)
-    tooltip:AddLine(string.format("%s listed · %s %s", Count(p.qty), p.source, Ago(p.at)), 0.6, 0.6, 0.6)
+    local stack = GetStackCount(tooltip)
+    local status = string.format("%s listed · %s %s", Count(p.qty), p.source, Ago(p.at))
+    if stack <= 1 then
+        tooltip:AddDoubleLine("AH min", Money(p.min), 0.2, 1, 0.6, 1, 1, 1)
+        tooltip:AddDoubleLine("AH market", Money(p.market), 0.2, 1, 0.6, 1, 1, 1)
+    elseif IsShiftKeyDown() then
+        shiftTooltip = tooltip
+        tooltip:AddDoubleLine("AH min (each)", Money(p.min), 0.2, 1, 0.6, 1, 1, 1)
+        tooltip:AddDoubleLine("AH market (each)", Money(p.market), 0.2, 1, 0.6, 1, 1, 1)
+    else
+        shiftTooltip = tooltip
+        tooltip:AddDoubleLine("AH min (x" .. Count(stack) .. ")", Money(p.min * stack), 0.2, 1, 0.6, 1, 1, 1)
+        tooltip:AddDoubleLine("AH market (x" .. Count(stack) .. ")", Money(p.market * stack), 0.2, 1, 0.6, 1, 1, 1)
+        status = status .. " · Shift: each"
+    end
+    tooltip:AddLine(status, 0.6, 0.6, 0.6)
+end
+
+-- Tooltips don't redraw on their own when a modifier changes, so ask for a refresh.
+local function RefreshShiftTooltip()
+    local tt = shiftTooltip
+    if not tt or not tt:IsShown() then shiftTooltip = nil return end
+    if tt.RefreshData then
+        pcall(tt.RefreshData, tt)
+        return
+    end
+    local owner = tt.GetOwner and tt:GetOwner()
+    local onEnter = owner and owner.GetScript and owner:GetScript("OnEnter")
+    if onEnter then pcall(onEnter, owner) end
 end
 
 local diag = { hookCalls = 0, secretSkips = 0, noId = 0, lastId = nil, lastError = nil }
@@ -200,8 +276,13 @@ frame:RegisterEvent("ADDON_LOADED")
 frame:RegisterEvent("PLAYER_LOGIN")
 frame:RegisterEvent("COMMODITY_SEARCH_RESULTS_UPDATED")
 frame:RegisterEvent("ITEM_SEARCH_RESULTS_UPDATED")
+frame:RegisterEvent("MODIFIER_STATE_CHANGED")
 
 frame:SetScript("OnEvent", function(_, event, arg1)
+    if event == "MODIFIER_STATE_CHANGED" then
+        if arg1 == "LSHIFT" or arg1 == "RSHIFT" then RefreshShiftTooltip() end
+        return
+    end
     if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
         LiveAHPricesDB = LiveAHPricesDB or {}
         db = LiveAHPricesDB
