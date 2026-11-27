@@ -63,6 +63,8 @@ function BreakUpLargeNumbers(n) return tostring(n) end
 printed = {}
 function print(...) local t = {...} for i=1,#t do t[i]=tostring(t[i]) end printed[#printed+1] = table.concat(t, " ") end
 Enum = { TooltipDataType = { Item = 0 } }
+SlashCmdList = {}
+function GetBuildInfo() return "1.60.1", "70500", "Nov 1 2026", 16001 end
 TooltipDataProcessor = { AddTooltipPostCall = function(_, fn) tooltipHook = fn end }
 local handlers
 function CreateFrame() return { RegisterEvent = function() end, SetScript = function(self, _, fn) handlers = fn; self.fn = fn end } end
@@ -126,6 +128,22 @@ def test_lua(price_lua: str):
     lua2.globals().fire("ADDON_LOADED", "LiveAHPrices")
     lua2.globals().fire("PLAYER_LOGIN")
     print("no-data login msg:", lua2.globals().printed[1])
+    lua.globals().SlashCmdList.LIVEAHPRICES("")
+    out = "\n".join(str(v) for _, v in sorted(lua.globals().printed.items()) if "Live AH" in str(v))
+    print("--- /ahprices\n" + out)
+    assert "items parsed" in out and "Peacebloom (2447):" in out
+    # Forever's client: neither coin formatter exists -> built-in fallback must work
+    lua3 = lupa_mod.LuaRuntime()
+    lua3.execute(STUBS + "\nGetCoinTextureString = nil; C_CurrencyInfo = nil; BreakUpLargeNumbers = nil")
+    lua3.execute(price_lua)
+    lua3.eval("function(src) return loadstring(src) end")(addon)("LiveAHPrices")
+    lua3.globals().fire("ADDON_LOADED", "LiveAHPrices")
+    t3 = lua3.globals().hover(2447)
+    print("--- tooltip 2447 (Forever client, fallback coins)\n" + t3)
+    assert "UI-SilverIcon" in t3 and "5|T" in t3 and "100 listed" in t3, t3
+    # namespaced formatter is preferred when present
+    lua3.execute("C_CurrencyInfo = { GetCoinTextureString = function(c) return 'NS' .. c end }")
+    assert "NS500" in lua3.globals().hover(2447)
     print("lua: addon OK")
 
 
