@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.9"
+# dependencies = []
+# ///
 """
 ah_sync.py - pulls WoW: Forever auction house data from the Battle.net API and
 writes it into the LiveAHPrices addon as Data/PriceData.lua.
@@ -7,17 +11,20 @@ WoW addons cannot make network requests, so this script is the bridge: it
 fetches the latest auction snapshot, boils it down to one price row per item,
 and writes a Lua file the addon loads at login or /reload.
 
-No third-party dependencies (stdlib only, Python 3.9+).
+No third-party dependencies (stdlib only). Run it with uv.
 
-Credentials come from env vars (create a client at https://develop.battle.net):
-    BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET
+Settings come from environment variables, or from a `.env` file in the addon
+folder (copy .env.example). Real environment variables win over .env:
+    BLIZZARD_CLIENT_ID, BLIZZARD_CLIENT_SECRET   (https://develop.battle.net)
+    BLIZZARD_REGION   us | eu | kr | tw          (default us)
+    LIVEAH_RULESET    ruleset id                 (default 2)
+    LIVEAH_HOUSE      auction house id(s), comma-separated; first is the addon default
 
-Examples:
-    python ah_sync.py rulesets
-    python ah_sync.py houses --ruleset 2
-    python ah_sync.py price 2447 --ruleset 2 --house 110
-    python ah_sync.py sync --ruleset 2 --house 110      # writes ../Data/PriceData.lua
-    python ah_sync.py sync ... --watch            # keep running, rewrite when Blizzard publishes a new snapshot
+Examples (from the addon folder):
+    uv run companion/ah_sync.py houses
+    uv run companion/ah_sync.py price 2447
+    uv run companion/ah_sync.py sync              # writes Data/PriceData.lua
+    uv run companion/ah_sync.py sync --watch      # keep running, rewrite on each new snapshot
 
 Forever API notes (unofficial, observed Nov 2026 - may change):
   * Namespaces are {static,dynamic,profile}-forever-{region}.
@@ -55,8 +62,28 @@ GAME = "forever"
 MARKET_FRACTION = 0.15  # "market" = avg unit price of the cheapest 15% of listed units
 
 
+ADDON_DIR = Path(__file__).resolve().parent.parent
+
+
 class ApiError(RuntimeError):
     pass
+
+
+def load_dotenv(path: Path) -> None:
+    """Minimal .env reader: KEY=VALUE lines, # comments, optional quotes. Never overrides real env vars."""
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip().removeprefix("export ").strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key and value:
+            os.environ.setdefault(key, value)
 
 
 # --------------------------------------------------------------------------- API client
@@ -261,9 +288,23 @@ def cmd_rulesets(client, args):
     print(json.dumps(client.rulesets(), indent=2))
 
 
+# Which ruleset each house belongs to. Not in the API: community mapping from
+# Erorus on the Blizzard API forums (2026-11-26). Hardcore (112/115/118) is empty.
+HOUSE_RULESETS = {
+    110: "PvP", 111: "Normal", 112: "Hardcore",
+    113: "PvP", 114: "Normal", 115: "Hardcore",
+    116: "PvP", 117: "Normal", 118: "Hardcore",
+    119: "Roleplay", 120: "Roleplay", 121: "Roleplay",
+    123: "Roleplay PvP", 124: "Roleplay PvP", 125: "Roleplay PvP",
+}
+
+
 def cmd_houses(client, args):
-    for h in client.houses(args.ruleset):
-        print(f"{h.get('id'):>5}  {h.get('name')}")
+    houses = sorted(client.houses(args.ruleset), key=lambda h: (h.get("name", ""), h.get("id", 0)))
+    for h in houses:
+        ruleset = HOUSE_RULESETS.get(h.get("id"), "?")
+        print(f"{h.get('id'):>5}  {h.get('name'):<26}  {ruleset}")
+    print("\nPick the house for your faction AND your character's ruleset (PvP / Normal / Roleplay / ...).")
 
 
 def cmd_price(client, args):
@@ -278,9 +319,6 @@ def cmd_price(client, args):
 
 
 def cmd_sync(client, args):
-    if not args.addon_dir:
-        sys.exit("--addon-dir (or LIVEAH_ADDON_DIR) is required, e.g. "
-                 r'"C:\Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns\LiveAHPrices"')
     out_path = Path(args.addon_dir) / "Data" / "PriceData.lua"
     cache: dict[int, dict] = {}
     since: dict[int, str | None] = {}
@@ -304,8 +342,13 @@ def cmd_sync(client, args):
 
         if changed and cache:
             ordered = [cache[h] for h in args.house if h in cache]
+            first_write = not out_path.exists()
             atomic_write(out_path, render_lua(client.region, args.ruleset, ordered))
-            print(f"Wrote {out_path}  - type /reload in game to load it.")
+            if first_write:
+                print(f"Created {out_path}\n  First sync: fully RESTART WoW once. The game can't see files that were "
+                      "created after it launched, and /reload won't pick this one up. After that, /reload is enough.")
+            else:
+                print(f"Wrote {out_path}  - type /reload in game to load it.")
         elif not args.watch:
             print("Nothing new to write.")
 
@@ -315,6 +358,8 @@ def cmd_sync(client, args):
 
 
 def main(argv: list[str] | None = None) -> None:
+    load_dotenv(ADDON_DIR / ".env")
+    load_dotenv(Path.cwd() / ".env")
     p = argparse.ArgumentParser(description="Sync WoW: Forever AH prices into the LiveAHPrices addon.")
     p.add_argument("--region", default=os.environ.get("BLIZZARD_REGION", "us"), choices=["us", "eu", "kr", "tw"])
     p.add_argument("--locale", default="en_US")
@@ -323,7 +368,7 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("rulesets", help="list rulesets (Forever's replacement for realms)")
 
     sp = sub.add_parser("houses", help="list auction houses for a ruleset")
-    sp.add_argument("--ruleset", type=int, default=2)
+    sp.add_argument("--ruleset", type=int, default=int(os.environ.get("LIVEAH_RULESET", 2)))
 
     def add_common(sp):
         sp.add_argument("--ruleset", type=int, default=int(os.environ.get("LIVEAH_RULESET", 2)))
@@ -336,7 +381,7 @@ def main(argv: list[str] | None = None) -> None:
 
     sp = sub.add_parser("sync", help="write Data/PriceData.lua into the addon folder")
     add_common(sp)
-    sp.add_argument("--addon-dir", default=os.environ.get("LIVEAH_ADDON_DIR") or str(Path(__file__).resolve().parent.parent),
+    sp.add_argument("--addon-dir", default=os.environ.get("LIVEAH_ADDON_DIR") or str(ADDON_DIR),
                     help="addon folder to write Data/PriceData.lua into (default: the folder this script lives in)")
     sp.add_argument("--watch", action="store_true", help="keep running and rewrite on new snapshots")
     sp.add_argument("--interval", type=int, default=600, help="seconds between checks in --watch mode")
@@ -345,12 +390,13 @@ def main(argv: list[str] | None = None) -> None:
     if getattr(args, "house", None) is None and args.cmd in ("price", "sync"):
         env_house = os.environ.get("LIVEAH_HOUSE")
         if not env_house:
-            p.error("--house is required (find ids with: ah_sync.py houses)")
+            p.error("set LIVEAH_HOUSE in .env or pass --house (find ids with: uv run companion/ah_sync.py houses)")
         args.house = [int(h) for h in env_house.split(",")]
 
     cid, secret = os.environ.get("BLIZZARD_CLIENT_ID"), os.environ.get("BLIZZARD_CLIENT_SECRET")
     if not cid or not secret:
-        sys.exit("Set BLIZZARD_CLIENT_ID and BLIZZARD_CLIENT_SECRET (create a client at https://develop.battle.net).")
+        sys.exit(f"Missing BLIZZARD_CLIENT_ID / BLIZZARD_CLIENT_SECRET. Copy .env.example to {ADDON_DIR / '.env'} "
+                 "and fill them in (create a client at https://develop.battle.net/access/clients).")
     client = BlizzardClient(cid, secret, args.region, args.locale)
     try:
         {"rulesets": cmd_rulesets, "houses": cmd_houses, "price": cmd_price, "sync": cmd_sync}[args.cmd](client, args)

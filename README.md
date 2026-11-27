@@ -32,34 +32,38 @@ If WoW reports the addon as out of date, run `/dump (select(4, GetBuildInfo()))`
 
 ## Optional: API prices for when you're away from the AH
 
+Uses [uv](https://docs.astral.sh/uv/). The script has no dependencies, so `uv run` just works.
+Run these commands in Git Bash from the addon folder:
+
+```bash
+cd "/d/BattlenetGames/World of Warcraft/_forever_/Interface/AddOns/LiveAHPrices"
+```
+
 1. Create a client at https://develop.battle.net/access/clients to get a client ID and secret.
-2. Set your credentials. Open a new terminal afterwards so they take effect:
-   ```powershell
-   setx BLIZZARD_CLIENT_ID "your-id"
-   setx BLIZZARD_CLIENT_SECRET "your-secret"
+2. Copy `.env.example` to `.env` and fill in `BLIZZARD_CLIENT_ID` and `BLIZZARD_CLIENT_SECRET`. `.env` is gitignored, so it never gets pushed.
+3. Find your auction house id and put it in `.env` as `LIVEAH_HOUSE`:
+   ```bash
+   uv run companion/ah_sync.py houses
    ```
-3. Find your auction house id. Forever uses *rulesets* instead of realms: 1 PvP, 2 Normal, 3 Roleplay, 15 Roleplay PvP.
-   ```powershell
-   cd "D:\BattlenetGames\World of Warcraft\_forever_\Interface\AddOns\LiveAHPrices"
-   python companion\ah_sync.py houses --ruleset 2
-   ```
+   Forever uses *rulesets* instead of realms (`LIVEAH_RULESET`: 1 PvP, 2 Normal, 3 Roleplay, 15 Roleplay PvP).
 4. Check a single item, for example Peacebloom (2447):
-   ```powershell
-   python companion\ah_sync.py price 2447 --ruleset 2 --house 110
+   ```bash
+   uv run companion/ah_sync.py price 2447
    ```
-5. Sync. The script writes `Data\PriceData.lua` into this folder. `--watch` keeps it running and picks up each new snapshot:
-   ```powershell
-   python companion\ah_sync.py sync --ruleset 2 --house 110 --watch
+5. Sync. The script writes `Data/PriceData.lua` into this folder. `--watch` keeps it running and picks up each new snapshot:
+   ```bash
+   uv run companion/ah_sync.py sync --watch
    ```
-   After a sync, type `/reload` in game.
+   After a sync, type `/reload` in game. **The very first sync creates a new file, so fully restart WoW that one time:** the game can't see files that were created after it launched.
+
+Any setting can also be passed as a flag (`--house 110 --ruleset 2 --region us`), and real environment variables take precedence over `.env`.
 
 `Data/PriceData.lua` is gitignored, so syncing never conflicts with `git pull`. The addon works fine when the file doesn't exist yet.
 
 ## Development
 
-```powershell
-pip install lupa          # Lua 5.1 runtime, only needed for the tests
-python tests\test_all.py  # fake API payloads -> ah_sync -> PriceData -> addon under a stubbed WoW API
+```bash
+uv run tests/test_all.py   # fake API payloads -> ah_sync -> PriceData -> addon under a stubbed WoW API (Lua 5.1)
 ```
 
 ## Caveats
