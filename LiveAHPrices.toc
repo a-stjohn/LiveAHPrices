@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: Live AH Prices
+## Notes: Shows auction house prices in item tooltips (WoW: Forever).
+## Author: You
+## Version: 0.1.0
+## SavedVariables: LiveAHPricesDB
+
+Data\PriceData.lua
+LiveAHPrices.lua

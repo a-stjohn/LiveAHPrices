@@ -1,0 +1,130 @@
+"""End-to-end test: fake API payloads -> ah_sync -> PriceData.lua -> addon under stubbed WoW API (Lua 5.1)."""
+import sys, time, tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "companion"))
+import ah_sync  # noqa: E402
+
+try:
+    import lupa.lua51 as lupa_mod
+except ImportError:
+    import lupa as lupa_mod
+    print("WARN: lua51 not available, using default lupa runtime")
+
+
+class FakeClient:
+    region = "us"
+
+    def house(self, ruleset, house_id, if_modified_since=None):
+        if if_modified_since == "SAME":
+            return None, "SAME"
+        return {
+            "id": house_id, "name": 'Alliance "Test" House',
+            "auctions": [
+                {"id": 1, "item": {"id": 4306}, "buyout": 2000, "quantity": 20},   # 100c/u
+                {"id": 2, "item": {"id": 4306}, "buyout": 1200, "quantity": 10},   # 120c/u
+                {"id": 3, "item": {"id": 9999}, "bid": 50, "quantity": 1},         # bid-only -> skipped
+            ],
+            "commodities": {"href": "..."},
+        }, "Fri, 27 Nov 2026 13:00:00 GMT"
+
+    def commodities(self, ruleset, house_id):
+        return [
+            {"id": 10, "item": {"id": 2447}, "unit_price": 500, "quantity": 5},
+            {"id": 11, "item": {"id": 2447}, "unit_price": 700, "quantity": 95},
+        ]
+
+
+def test_python():
+    h, lm = ah_sync.fetch_house(FakeClient(), 2, 110, None)
+    items = h["items"]
+    assert 9999 not in items
+    # 2447: 100 units, 15% = 15 units -> 5@500 + 10@700 = 9500/15 = 633
+    assert items[2447] == ah_sync.ItemPrice(500, 633, 100, 2), items[2447]
+    # 4306: 30 units -> target 5 -> all at 100
+    assert items[4306] == ah_sync.ItemPrice(100, 100, 30, 2), items[4306]
+    assert h["snapshot_at"] == 1795784400, h["snapshot_at"]
+    assert ah_sync.fetch_house(FakeClient(), 2, 110, "SAME")[0] is None
+    print("python: aggregation OK")
+    return ah_sync.render_lua("us", 2, [h])
+
+
+STUBS = r"""
+local now = 1795784400 + 3 * 60
+function time() return now end
+function wipe(t) for k in pairs(t) do t[k] = nil end return t end
+function GetCoinTextureString(c) return string.format("%dg%02ds%02dc", math.floor(c/10000), math.floor(c/100)%100, c%100) end
+function BreakUpLargeNumbers(n) return tostring(n) end
+printed = {}
+function print(...) local t = {...} for i=1,#t do t[i]=tostring(t[i]) end printed[#printed+1] = table.concat(t, " ") end
+Enum = { TooltipDataType = { Item = 0 } }
+TooltipDataProcessor = { AddTooltipPostCall = function(_, fn) tooltipHook = fn end }
+local handlers
+function CreateFrame() return { RegisterEvent = function() end, SetScript = function(self, _, fn) handlers = fn; self.fn = fn end } end
+function fire(event, ...) handlers(nil, event, ...) end
+-- fake AH: commodity 2447 has two rows, item 4306 has none
+C_AuctionHouse = {
+  GetNumCommoditySearchResults = function(id) return id == 2447 and 2 or 0 end,
+  GetCommoditySearchResultInfo = function(id, i) return ({ {unitPrice=450, quantity=10}, {unitPrice=480, quantity=90} })[i] end,
+  GetCommoditySearchResultsQuantity = function(id) return id == 2447 and 100 or 0 end,
+  GetNumItemSearchResults = function() return 0 end,
+  GetItemSearchResultInfo = function() return nil end,
+}
+function newTooltip() local tt = { lines = {} }
+  function tt:AddDoubleLine(l, r) self.lines[#self.lines+1] = l .. " | " .. r end
+  function tt:AddLine(l) self.lines[#self.lines+1] = l end
+  return tt end
+function hover(id) local tt = newTooltip(); tooltipHook(tt, { id = id }); return table.concat(tt.lines, "\n") end
+"""
+
+
+def test_lua(price_lua: str):
+    lua = lupa_mod.LuaRuntime(unpack_returned_tuples=True)
+    print("lua:", lua.eval("_VERSION"))
+    lua.execute(STUBS)
+    lua.execute(price_lua)
+    addon = (ROOT / "LiveAHPrices.lua").read_text()
+    loader = lua.eval("function(src) return loadstring(src, 'LiveAHPrices.lua') end")
+    chunk = loader(addon)
+    assert chunk, "addon failed to compile"
+    chunk("LiveAHPrices")
+    fire = lua.globals().fire
+    hover = lua.globals().hover
+    fire("ADDON_LOADED", "LiveAHPrices")
+    fire("PLAYER_LOGIN")
+    print("login msg:", lua.globals().printed[1])
+
+    t = hover(2447)
+    print("--- tooltip 2447 (API)\n" + t)
+    assert "AH min | 0g05s00c" in t and "AH market | 0g06s33c" in t and "API 3m ago" in t
+    assert hover(123456) == "", "unknown item should add nothing"
+
+    # live search beats API snapshot
+    fire("COMMODITY_SEARCH_RESULTS_UPDATED", 2447)
+    t = hover(2447)
+    print("--- tooltip 2447 (after live AH search)\n" + t)
+    assert "AH min | 0g04s50c" in t and "live just now" in t
+    # 15 units: 10@450 + 5@480 = 6900/15 = 460
+    assert "AH market | 0g04s60c" in t
+
+    # live search with zero listings
+    fire("ITEM_SEARCH_RESULTS_UPDATED", lua.table_from({"itemID": 4306}))
+    t = hover(4306)
+    print("--- tooltip 4306 (live, none listed)\n" + t)
+    assert "none listed (live" in t
+
+    # placeholder data file must load cleanly too
+    lua2 = lupa_mod.LuaRuntime()
+    lua2.execute(STUBS)
+    # no PriceData.lua at all (fresh clone, companion never run)
+    lua2.eval("function(src) return loadstring(src) end")(addon)("LiveAHPrices")
+    lua2.globals().fire("ADDON_LOADED", "LiveAHPrices")
+    lua2.globals().fire("PLAYER_LOGIN")
+    print("no-data login msg:", lua2.globals().printed[1])
+    print("lua: addon OK")
+
+
+if __name__ == "__main__":
+    test_lua(test_python())
+    print("ALL TESTS PASSED")
