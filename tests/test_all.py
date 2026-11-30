@@ -29,6 +29,7 @@ class FakeClient:
                 {"id": 1, "item": {"id": 4306}, "buyout": 2000, "quantity": 20},   # 100c/u
                 {"id": 2, "item": {"id": 4306}, "buyout": 1200, "quantity": 10},   # 120c/u
                 {"id": 3, "item": {"id": 9999}, "bid": 50, "quantity": 1},         # bid-only -> skipped
+                {"id": 4, "item": {"id": 8218}, "buyout": 43175, "quantity": 1},   # ammo pouch
             ],
             "commodities": {"href": "..."},
         }, "Fri, 27 Nov 2026 13:00:00 GMT"
@@ -89,6 +90,9 @@ C_Container = { GetContainerItemInfo = function(bag, slot)
   if bag == 0 and slot == 1 then return { stackCount = 20 } end
   if bag == 0 and slot == 2 then return { stackCount = 1 } end end }
 refreshes = 0
+-- equipped ammo pouch (item 8218, max stack 1) in bag slot 20: count reports the 2750 arrows inside it
+function GetInventoryItemCount(unit, slot) if slot == 20 then return 2750 end return 1 end
+C_Item = { GetItemMaxStackSizeByID = function(id) if id == 8218 then return 1 end return id == 2447 and 1000 or nil end }
 -- retail-style tooltip that remembers its getter (SetBagItem -> "GetBagItem", bag, slot)
 function bagTooltip(id, getterName, ...)
   local tt = newTooltip(); tt.shown = true
@@ -171,6 +175,10 @@ def test_lua(price_lua: str):
     assert "AH min (x20) | 0g90s00c" in t, t
     t = g.text(g.bagTooltip(2447, "GetBagItem", 9, 9))   # empty/unknown slot
     assert "AH min | 0g04s50c" in t, t
+    # equipped ammo pouch: must not be multiplied by the ammo inside it
+    t = g.text(g.bagTooltip(8218, "GetInventoryItem", "player", 20))
+    print("--- tooltip 8218, equipped ammo pouch\n" + t)
+    assert "(x" not in t and "AH min | " in t, t
 
     # live search with zero listings
     fire("ITEM_SEARCH_RESULTS_UPDATED", lua.table_from({"itemID": 4306}))

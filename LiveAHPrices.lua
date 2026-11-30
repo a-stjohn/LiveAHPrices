@@ -162,7 +162,17 @@ local function ValidCount(n)
     return math.floor(n)
 end
 
-local function GetStackCount(tooltip)
+-- Max stack size for an item, or nil if the client doesn't know it yet.
+local function MaxStack(itemID)
+    local ok, n = pcall(function()
+        if C_Item and C_Item.GetItemMaxStackSizeByID then return C_Item.GetItemMaxStackSizeByID(itemID) end
+        local getInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+        return getInfo and select(8, getInfo(itemID))
+    end)
+    if ok and type(n) == "number" and not IsSecret(n) then return n end
+end
+
+local function RawStackCount(tooltip)
     local info = tooltip.processingInfo
     if not info and tooltip.GetPrimaryTooltipInfo then
         local ok, res = pcall(tooltip.GetPrimaryTooltipInfo, tooltip)
@@ -187,6 +197,15 @@ local function GetStackCount(tooltip)
     return 1
 end
 
+-- Items that can't stack (bags, quivers, ammo pouches, gear) are always priced as one item.
+-- GetInventoryItemCount on an equipped bag slot returns what's *inside* the bag (e.g. 2,750 arrows
+-- for an ammo pouch), which used to multiply the pouch's price by its contents.
+local function GetStackCount(tooltip, itemID)
+    local max = MaxStack(itemID)
+    if max and max <= 1 then return 1 end
+    return RawStackCount(tooltip)
+end
+
 local shiftTooltip   -- last tooltip that showed a stack total, refreshed when Shift is pressed/released
 
 local function AddPriceLines(tooltip, itemID)
@@ -197,7 +216,7 @@ local function AddPriceLines(tooltip, itemID)
         tooltip:AddDoubleLine("AH", "none listed (" .. p.source .. ", " .. Ago(p.at) .. ")", 0.2, 1, 0.6, 0.6, 0.6, 0.6)
         return
     end
-    local stack = GetStackCount(tooltip)
+    local stack = GetStackCount(tooltip, itemID)
     local status = string.format("%s listed · %s %s", Count(p.qty), p.source, Ago(p.at))
     if stack <= 1 then
         tooltip:AddDoubleLine("AH min", Money(p.min), 0.2, 1, 0.6, 1, 1, 1)
