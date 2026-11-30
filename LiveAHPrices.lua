@@ -3,7 +3,8 @@
 --   1. "live": results of any Auction House search you run in game (saved automatically)
 --   2. "API":  the Battle.net snapshot written to Data/PriceData.lua by companion/ah_sync.py
 
-local ADDON_NAME = ...
+local ADDON_NAME, ns = ...
+ns = ns or {}                  -- shared with Search.lua
 local MARKET_FRACTION = 0.15   -- must match ah_sync.py
 local LIVE_MAX_AGE = 14 * 86400
 
@@ -65,6 +66,12 @@ local function Summarize(rows, totalQty)
     return rows[1][1], spent / took
 end
 
+-- Shared with Search.lua
+ns.Money, ns.Count, ns.Ago = Money, Count, Ago
+ns.apiItems = apiItems         -- same table for the whole session (LoadApiData wipes and refills it)
+function ns.GetDB() return db end
+function ns.GetApiHouse() return apiHouse end
+
 -------------------------------------------------------------------------------- API snapshot
 
 local function LoadApiData()
@@ -90,10 +97,11 @@ local function SaveLive(itemID, rows, totalQty)
     if not db or not itemID then return end
     if #rows == 0 then
         db.live[itemID] = { 0, 0, 0, time() }          -- searched, nothing with a buyout listed
-        return
+    else
+        local mn, market = Summarize(rows, totalQty)
+        db.live[itemID] = { math.floor(mn + 0.5), math.floor(market + 0.5), totalQty, time() }
     end
-    local mn, market = Summarize(rows, totalQty)
-    db.live[itemID] = { math.floor(mn + 0.5), math.floor(market + 0.5), totalQty, time() }
+    if ns.OnLiveSaved then ns.OnLiveSaved(itemID) end  -- lets the search index pick up new items
 end
 
 local function OnCommodityResults(itemID)
@@ -313,7 +321,7 @@ frame:SetScript("OnEvent", function(_, event, arg1)
         LoadApiData()
     elseif event == "PLAYER_LOGIN" then
         if apiHouse then
-            print(string.format("|cff33ff99Live AH Prices|r: %s snapshot from %s.", apiHouse.name or "API", Ago(apiHouse.snapshotAt)))
+            print(string.format("|cff33ff99Live AH Prices|r: %s snapshot from %s. Type /ahs to search it.", apiHouse.name or "API", Ago(apiHouse.snapshotAt)))
         else
             print("|cff33ff99Live AH Prices|r: no API snapshot yet. Prices will appear after you search the AH, or after running ah_sync.py.")
         end

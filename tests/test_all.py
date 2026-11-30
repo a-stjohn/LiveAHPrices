@@ -2,7 +2,8 @@
 # requires-python = ">=3.9"
 # dependencies = ["lupa"]
 # ///
-"""End-to-end test: fake API payloads -> ah_sync -> PriceData.lua -> addon under stubbed WoW API (Lua 5.1)."""
+"""End-to-end test: fake API payloads -> ah_sync -> PriceData.lua -> addon under stubbed WoW API (Lua 5.1).
+Also covers /ahs search (ranking, narrowing, async name loading, window) and benchmarks it on ~7.5k items."""
 import sys, time, tempfile
 from pathlib import Path
 
@@ -67,9 +68,42 @@ Enum = { TooltipDataType = { Item = 0 } }
 SlashCmdList = {}
 function GetBuildInfo() return "1.60.1", "70500", "Nov 1 2026", 16001 end
 TooltipDataProcessor = { AddTooltipPostCall = function(_, fn) tooltipHook = fn end }
-local handlers
-function CreateFrame() return { RegisterEvent = function() end, SetScript = function(self, _, fn) handlers = fn; self.fn = fn end } end
-function fire(event, ...) handlers(nil, event, ...) end
+-- Minimal widget mock: any method not defined below is a no-op, so UI code can run headless.
+local eventFrames, updaters = {}, {}
+local Widget = {}
+local function noop() end
+local WidgetMT = { __index = function(_, k) local v = Widget[k]; if v ~= nil then return v end return noop end }
+function newWidget(kind) return setmetatable({ kind = kind, shown = true, scripts = {} }, WidgetMT) end
+function Widget:SetScript(what, fn)
+  self.scripts[what] = fn
+  if what == "OnEvent" then eventFrames[#eventFrames + 1] = self end
+  if what == "OnUpdate" then updaters[#updaters + 1] = self end
+end
+function Widget:HookScript(what, fn)
+  local old = self.scripts[what]
+  self.scripts[what] = old and function(...) old(...); fn(...) end or fn
+end
+function Widget:GetScript(what) return self.scripts[what] end
+Widget.TitleText = false  -- a field, not a method: frames start without one
+function Widget:Show() local was = self.shown; self.shown = true; if not was and self.scripts.OnShow then self.scripts.OnShow(self) end end
+function Widget:Hide() local was = self.shown; self.shown = false; if was and self.scripts.OnHide then self.scripts.OnHide(self) end end
+function Widget:IsShown() return self.shown end
+function Widget:SetText(t) self.text = t; if self.scripts.OnTextChanged then self.scripts.OnTextChanged(self, false) end end
+function Widget:GetText() return self.text end
+function Widget:SetTexture(t) self.texture = t end
+function Widget:SetTextColor(r, g, b) self.color = { r, g, b } end
+function Widget:CreateFontString() return newWidget("FontString") end
+function Widget:CreateTexture() return newWidget("Texture") end
+function Widget:SetOwner(owner) self.owner = owner end
+function Widget:GetOwner() return self.owner end
+function Widget:SetItemByID(id) self.itemID = id end
+function CreateFrame(kind, name, parent, template)
+  local w = newWidget(kind); w.template = template
+  if name then _G[name] = w end
+  return w
+end
+function fire(event, ...) for _, f in ipairs(eventFrames) do f.scripts.OnEvent(f, event, ...) end end
+function tick(n) for _ = 1, n or 1 do for _, f in ipairs(updaters) do if f.shown then f.scripts.OnUpdate(f, 0.016) end end end end
 -- fake AH: commodity 2447 has two rows, item 4306 has none
 C_AuctionHouse = {
   GetNumCommoditySearchResults = function(id) return id == 2447 and 2 or 0 end,
@@ -213,6 +247,206 @@ def test_lua(price_lua: str):
     print("lua: addon OK")
 
 
+# --------------------------------------------------------------------------- /ahs search
+
+SEARCH_STUBS = r"""
+local clockNow = time()
+function GetTime() return clockNow end
+function advance(sec) clockNow = clockNow + sec end
+function debugprofilestop() return os.clock() * 1000 end
+timers = {}
+C_Timer = { After = function(d, fn) timers[#timers + 1] = fn end }
+UIParent = newWidget("Frame")
+GameTooltip = newWidget("GameTooltip")
+UISpecialFrames = {}
+ITEM_QUALITY_COLORS = { [1] = { r = 1, g = 1, b = 1 }, [2] = { r = 0.1, g = 1, b = 0 } }
+clicked = nil
+function HandleModifiedItemClick(link) clicked = link end
+itemNames = {}     -- what the client has cached
+serverNames = {}   -- what it only gets after asking the server
+requested = {}
+C_Item.GetItemNameByID = function(id) return itemNames[id] end
+C_Item.RequestLoadItemDataByID = function(id) requested[id] = (requested[id] or 0) + 1 end
+C_Item.GetItemQualityByID = function(id) return 1 end
+C_Item.GetItemIconByID = function(id) return 134400 + id end
+C_Item.GetItemInfo = function(id) local n = itemNames[id]; if n then return n, "|cffffffff|Hitem:" .. id .. "::::|h[" .. n .. "]|h|r" end end
+function serverAnswers(id, ok)
+  if ok then itemNames[id] = serverNames[id] end
+  fire("ITEM_DATA_LOAD_RESULT", id, ok)
+end
+function ids(list) local t = {} for i, id in ipairs(list) do t[i] = tostring(id) end return table.concat(t, ",") end
+"""
+
+SEARCH_ITEMS = {
+    2589: "Linen Cloth", 2592: "Wool Cloth", 4306: "Silk Cloth", 4338: "Mageweave Cloth",
+    14047: "Runecloth", 12345: "Cloth", 2447: "Peacebloom", 765: "Silverleaf", 2449: "Earthroot",
+    2770: "Copper Ore", 2771: "Tin Ore", 2772: "Iron Ore", 2840: "Copper Bar", 3858: "Mithril Ore",
+    5000: "Lion's Mane", 99999: None,
+}
+UNCACHED = {3858: "Mithril Ore"}       # client has to ask the server
+NEVER = {99999}                        # server says the item doesn't exist
+
+
+def load_search_runtime(items: dict):
+    lua = lupa_mod.LuaRuntime(unpack_returned_tuples=True)
+    lua.execute(STUBS)
+    lua.execute(SEARCH_STUBS)
+    blob = ";".join(f"{i}:100:120:5:1" for i in sorted(items))
+    lua.execute(f'LiveAHPrices_Data = {{ generatedAt = 1795784400, defaultHouse = 110, houses = {{ [110] = '
+                f'{{ name = "Alliance Auction House", snapshotAt = 1795784400, items = "{blob}" }} }} }}')
+    g = lua.globals()
+    loader = lua.eval("function(src, name) return loadstring(src, name) end")
+    ns = lua.table()
+    for fname in ("LiveAHPrices.lua", "Search.lua"):
+        chunk = loader((ROOT / fname).read_text(), fname)
+        assert chunk, f"{fname} failed to compile"
+        chunk("LiveAHPrices", ns)
+    return lua, g, ns
+
+
+def test_search():
+    lua, g, ns = load_search_runtime(SEARCH_ITEMS)
+    for i, n in SEARCH_ITEMS.items():
+        if n and i not in UNCACHED:
+            g.itemNames[i] = n
+    for i, n in UNCACHED.items():
+        g.serverNames[i] = n
+    fire, S = g.fire, ns.Search
+    fire("ADDON_LOADED", "LiveAHPrices")
+    fire("PLAYER_LOGIN")
+    assert len(g.timers) == 1, "indexing should be scheduled after login, not run during it"
+    g.timers[1]()                          # login delay elapses -> Start()
+    g.tick(3)
+    named, todo = S.Status()
+    assert named == 14 and todo == 2, (named, todo)  # Mithril + 99999 waiting on the server
+    assert g.requested[3858] == 1 and g.requested[99999] == 1
+
+    q = lambda text: g.ids(S.Query(text))
+    names = lambda text: [SEARCH_ITEMS[i] for i in S.Query(text).values()]
+
+    # ranking: exact, then prefix, then word start, then anywhere; A-Z inside each group
+    assert names("cloth") == ["Cloth", "Linen Cloth", "Mageweave Cloth", "Silk Cloth", "Wool Cloth", "Runecloth"], names("cloth")
+    assert names("si") == ["Silk Cloth", "Silverleaf"], names("si")
+    assert names("CLOTH wool") == ["Wool Cloth"]                     # any word order, case-insensitive
+    assert names("  copper   ore ") == ["Copper Ore"]
+    assert names("lions") == ["Lion's Mane"] and names("lion's") == ["Lion's Mane"]
+    assert names("ore") == ["Copper Ore", "Iron Ore", "Tin Ore"]     # Mithril not named yet
+    assert names("2447")[0] == "Peacebloom"                          # item id lookup
+    assert q("") == "" and q("zzz") == ""
+
+    # narrowing (typing more letters) must give exactly what a fresh search gives
+    for word in ("copper bar", "mageweave", "earthroot", "c l o"):
+        for k in range(1, len(word) + 1):
+            typed = q(word[:k])
+            q("xyz-reset")
+            assert typed == q(word[:k]), word[:k]
+
+    # the server answers: Mithril becomes searchable, the unknown item is dropped
+    g.serverAnswers(3858, True)
+    g.serverAnswers(99999, False)
+    g.tick(1)
+    assert names("ore") == ["Copper Ore", "Iron Ore", "Mithril Ore", "Tin Ore"], names("ore")
+    assert S.Status()[1] == 0
+
+    # an item first seen in a live AH search (not in the API data) is indexed too
+    g.itemNames[4338 + 1] = "Bolt of Mageweave"
+    fire("ITEM_SEARCH_RESULTS_UPDATED", lua.table_from({"itemID": 4339}))
+    g.tick(1)
+    assert "4339" in q("bolt"), q("bolt")
+
+    # public API with a limit
+    res, total = g.LiveAHPrices_Search("cloth", 2)
+    assert total == 6 and len(res) == 2
+
+    # window: /ahs <text>, rows, tooltip, shift-click, scrolling, toggle
+    slash = g.SlashCmdList.LIVEAHPRICESSEARCH
+    slash("silk")
+    f = g.LiveAHPricesSearchFrame
+    assert f.shown and f.box.text == "silk"
+    r1 = f.rows[1]
+    assert r1.name.text == "Silk Cloth" and r1.itemID == 4306 and r1.shown
+    assert r1.min.text == "0g01s00c" and r1.market.text == "0g01s20c" and r1.qty.text == "5", (r1.min.text, r1.qty.text)
+    assert not f.rows[2].shown
+    print("--- /ahs silk:", r1.name.text, "|", f.status.text)
+    r1.scripts.OnEnter(r1)
+    assert g.GameTooltip.itemID == 4306
+    r1.scripts.OnClick(r1)
+    assert "Hitem:4306" in g.clicked
+    f.box.SetText(f.box, "o")              # typing in the box: 15 hits, 14 rows
+    assert f.rows[1].name.text == "Bolt of Mageweave" and f.status.text.startswith("1-14 of 15"), f.status.text
+    f.list.scripts.OnMouseWheel(f.list, -1)  # scroll down (clamped to the last page)
+    assert f.rows[1].name.text == "Copper Ore" and f.status.text.startswith("2-15 of 15"), f.status.text
+    assert f.thumb.shown
+    slash("|cffffffff|Hitem:2447::::|h[Peacebloom]|h|r")   # shift-clicked link
+    assert f.box.text == "Peacebloom" and f.rows[1].itemID == 2447
+    slash("")
+    assert not f.shown, "/ahs with no text toggles the window"
+    slash("")
+    assert f.shown and f.rows[1].itemID == 2447, "reopening keeps the last search"
+    print("lua: search OK")
+
+
+def bench_search():
+    """~7.5k items (the real snapshot has ~7k) with made-up names: index build + per-keystroke cost."""
+    import random
+    rnd = random.Random(7)
+    words = ("Linen Wool Silk Mageweave Rune Felcloth Copper Tin Iron Mithril Thorium Bronze Steel Arcanite "
+             "Peacebloom Silverleaf Earthroot Mageroyal Briarthorn Bruiseweed Kingsblood Goldthorn Firebloom "
+             "Leather Hide Scale Ore Bar Bolt Cloth Potion Elixir Flask Scroll Bracers Boots Gloves Belt "
+             "Helm Shoulders Cloak Robe Vest Ring Amulet Sword Axe Mace Dagger Staff Bow Gun Shield of the "
+             "Bear Eagle Monkey Owl Tiger Wolf Falcon Whale Gorilla Boar Agility Strength Stamina").split()
+    items = {}
+    for i in range(7500):
+        items[1000 + i * 37] = " ".join(rnd.choice(words) for _ in range(rnd.randint(1, 4)))
+    lua, g, ns = load_search_runtime(items)
+    for i, n in items.items():
+        g.itemNames[i] = n
+    g.fire("ADDON_LOADED", "LiveAHPrices")
+    S = ns.Search
+    clock = lua.eval("function() return os.clock() end")
+
+    t0 = clock()
+    S.Start()
+    frame_ms = []
+    more = True
+    while more:
+        f0 = clock()
+        more = S.Work(3)
+        frame_ms.append((clock() - f0) * 1000)
+        g.advance(0.016)
+    build = (clock() - t0) * 1000
+    frames = len(frame_ms)
+    named = S.Status()[0]
+    assert named == 7500
+
+    def timed(text, reps=20):
+        t = clock()
+        for _ in range(reps):
+            S.Query("reset!")        # defeat narrowing so this is a full scan
+            S.Query(text)
+        return (clock() - t) * 1000 / reps
+
+    worst = 0.0
+    report = []
+    for text in ("e", "s", "silk", "silk cloth", "of the", "bracers of the bear", "12345", "zzz"):
+        ms = timed(text)
+        worst = max(worst, ms)
+        report.append(f"{text!r} {ms:.2f}ms ({len(S.Query(text))} hits)")
+    # typing a word letter by letter (narrowing kicks in after the first letter)
+    S.Query("reset!")
+    t = clock()
+    word = "mithril bar"
+    for k in range(1, len(word) + 1):
+        S.Query(word[:k])
+    typing = (clock() - t) * 1000 / len(word)
+    print(f"bench: indexed {named} names in {build:.0f}ms over {frames} frames, worst frame {max(frame_ms):.1f}ms")
+    print("bench: full-scan query: " + ", ".join(report))
+    print(f"bench: typing {word!r}: {typing:.2f}ms per keystroke")
+    assert worst < 50 and typing < 25 and max(frame_ms) < 25, "search got slow"
+
+
 if __name__ == "__main__":
     test_lua(test_python())
+    test_search()
+    bench_search()
     print("ALL TESTS PASSED")

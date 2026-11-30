@@ -25,6 +25,17 @@ AH market (x20)     92s       ⇧      AH market (each)    4s 60c
 
 *min* is the cheapest buyout per unit. *market* is the average unit price of the cheapest 15% of listed units, which a single cheap troll listing can't skew much.
 
+## Search prices from anywhere: `/ahs`
+
+Type `/ahs` to open a search window, or `/ahs silk` to search right away. It searches every item in the latest price data (the API snapshot plus anything you've searched at the AH), so you can look something up while you're out in the world.
+
+- Matches anywhere in the name, in any word order and case: `cloth wool` finds *Wool Cloth*.
+- Results are ranked: exact name, then names that start with what you typed, then whole-word matches, then everything else, A to Z within each group.
+- An item id works too (`/ahs 2447`). So does a shift-clicked item link: type `/ahs ` in chat, shift-click the item, and press Enter.
+- Hover a result for its tooltip with prices. Shift-click a result to link it in chat. Scroll with the mouse wheel; hold Shift to scroll a page at a time. `Esc` or `/ahs` closes it.
+
+The price data only has item ids, so the addon gets item names from the game client. It does this once per session, in the background, starting a few seconds after login, using about 3 ms per frame for a few frames. Items the client hasn't cached are fetched from the server and show up in results as they arrive; the status line shows progress. After that, each search is a single pass over about 7,000 names: about 2–3 ms for a fresh search and well under 1 ms per extra letter you type, since typing more only re-checks the previous matches.
+
 ## Install (clone straight into AddOns)
 
 ```powershell
@@ -34,7 +45,7 @@ git clone https://github.com/a-stjohn/LiveAHPrices.git
 
 The repo root *is* the addon folder, so WoW loads it as-is. If WoW is running, restart it once so it picks up the new addon.
 
-**To update:** run `git pull` inside `AddOns\LiveAHPrices`, then `/reload` in game. If the update changes the `.toc` file, restart WoW instead.
+**To update:** run `git pull` inside `AddOns\LiveAHPrices`, then `/reload` in game. If the update changes the `.toc` file or adds a new file, restart WoW instead.
 
 If WoW reports the addon as out of date, run `/dump (select(4, GetBuildInfo()))` in game and put that number on the `## Interface:` line of `LiveAHPrices.toc`. It is currently 16001.
 
@@ -72,6 +83,7 @@ Any setting can also be passed as a flag (`--house 110 --ruleset 2 --region us`)
 
 ```bash
 uv run tests/test_all.py   # fake API payloads -> ah_sync -> PriceData -> addon under a stubbed WoW API (Lua 5.1)
+                           # also tests /ahs search and benchmarks it on ~7.5k items
 ```
 
 ## Caveats
@@ -83,3 +95,4 @@ uv run tests/test_all.py   # fake API payloads -> ah_sync -> PriceData -> addon 
 ## For other addons
 
 `LiveAHPrices_GetPrice(itemID)` returns `{ min, market, qty, at, source }` or `nil`.
+`LiveAHPrices_Search(text, limit)` returns `{ itemID, ... }, totalMatches`, best match first.
