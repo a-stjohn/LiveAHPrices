@@ -7,6 +7,7 @@ local ADDON_NAME, ns = ...
 ns = ns or {}                  -- shared with Search.lua
 local MARKET_FRACTION = 0.15   -- must match ah_sync.py
 local LIVE_MAX_AGE = 14 * 86400
+local DB_SCHEMA = 2            -- 2: item (non-commodity) live prices fixed; older live rows are discarded
 
 local db                       -- SavedVariables: LiveAHPricesDB
 local apiItems = {}            -- [itemID] = { min, market, qty }
@@ -124,8 +125,11 @@ local function OnItemResults(itemKey)
     for i = 1, C_AuctionHouse.GetNumItemSearchResults(itemKey) or 0 do
         local r = C_AuctionHouse.GetItemSearchResultInfo(itemKey, i)
         if r and r.buyoutAmount then
+            -- buyoutAmount is already the price of ONE item. A row with quantity > 1 is several
+            -- identical auctions grouped together (e.g. 5 copies of a pattern at 26g 99s each),
+            -- not one stack priced as a whole, so it must not be divided by the quantity.
             local qty = math.max(1, r.quantity or 1)
-            rows[#rows + 1] = { r.buyoutAmount / qty, qty }
+            rows[#rows + 1] = { r.buyoutAmount, qty }
             total = total + qty
         end
     end
@@ -314,6 +318,10 @@ frame:SetScript("OnEvent", function(_, event, arg1)
         LiveAHPricesDB = LiveAHPricesDB or {}
         db = LiveAHPricesDB
         db.live = db.live or {}
+        if (db.schema or 1) < DB_SCHEMA then
+            wipe(db.live)                -- live rows from older versions may be wrong; the API snapshot covers them
+            db.schema = DB_SCHEMA
+        end
         local cutoff = time() - LIVE_MAX_AGE
         for id, row in pairs(db.live) do
             if row[4] < cutoff then db.live[id] = nil end

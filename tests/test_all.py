@@ -109,8 +109,11 @@ C_AuctionHouse = {
   GetNumCommoditySearchResults = function(id) return id == 2447 and 2 or 0 end,
   GetCommoditySearchResultInfo = function(id, i) return ({ {unitPrice=450, quantity=10}, {unitPrice=480, quantity=90} })[i] end,
   GetCommoditySearchResultsQuantity = function(id) return id == 2447 and 100 or 0 end,
-  GetNumItemSearchResults = function() return 0 end,
-  GetItemSearchResultInfo = function() return nil end,
+  -- item 7777 (a pattern): 5 identical auctions grouped in one row at 26g99s each, plus one at 28g
+  GetNumItemSearchResults = function(key) return key.itemID == 7777 and 2 or 0 end,
+  GetItemSearchResultInfo = function(key, i)
+    if key.itemID == 7777 then return ({ {buyoutAmount=269900, quantity=5}, {buyoutAmount=280000, quantity=1} })[i] end
+  end,
 }
 function newTooltip() local tt = { lines = {} }
   function tt:AddDoubleLine(l, r) self.lines[#self.lines+1] = l .. " | " .. r end
@@ -219,6 +222,25 @@ def test_lua(price_lua: str):
     t = hover(4306)
     print("--- tooltip 4306 (live, none listed)\n" + t)
     assert "none listed (live" in t
+
+    # grouped item auctions: buyoutAmount is per item, so a quantity-5 row is NOT divided by 5
+    fire("ITEM_SEARCH_RESULTS_UPDATED", lua.table_from({"itemID": 7777}))
+    t = hover(7777)
+    print("--- tooltip 7777 (live, 5 grouped auctions + 1)\n" + t)
+    assert "AH min | 26g99s00c" in t and "AH market | 26g99s00c" in t and "6 listed" in t, t
+
+    # live rows saved by older versions are discarded once (they may hold the divided price)
+    lua3 = lupa_mod.LuaRuntime()
+    lua3.execute(STUBS)
+    lua3.execute("LiveAHPricesDB = { live = { [7777] = { 5398, 5398, 6, time() } } }")
+    lua3.eval("function(src) return loadstring(src) end")(addon)("LiveAHPrices")
+    lua3.globals().fire("ADDON_LOADED", "LiveAHPrices")
+    db3 = lua3.globals().LiveAHPricesDB
+    assert db3.schema == 2 and db3.live[7777] is None, "old live rows should be dropped"
+    lua3.execute("LiveAHPricesDB.live[7777] = { 269900, 269900, 6, time() }")
+    lua3.globals().fire("ADDON_LOADED", "LiveAHPrices")
+    assert db3.live[7777] is not None, "current-schema live rows must be kept"
+    print("live schema migration OK")
 
     # placeholder data file must load cleanly too
     lua2 = lupa_mod.LuaRuntime()
