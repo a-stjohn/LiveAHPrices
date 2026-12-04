@@ -13,7 +13,7 @@ Prices come from two sources, and the tooltip uses whichever is newer:
 | Source | When it updates | Needs |
 |---|---|---|
 | **live** | Whenever you search the AH in game. Results are saved automatically, with no extra buttons | Nothing |
-| **API** | Blizzard publishes a new snapshot about once an hour. `companion/ah_sync.py` writes it to `Data/PriceData.lua`, and the game loads it at login or `/reload` | Python + a free Battle.net API client |
+| **API** | Blizzard publishes a new snapshot about once an hour. `companion/ah_sync.py` downloads it to `Data/PriceData.lua`, and the game loads it at login or `/reload` | [uv](https://docs.astral.sh/uv/) (no Blizzard account setup) |
 
 When you hover a stack (bags, bank, guild bank, mail, loot, trade), the prices are for the **whole stack**. Hold **Shift** to see the price of one item:
 
@@ -49,14 +49,31 @@ The repo root *is* the addon folder, so WoW loads it as-is. If WoW is running, r
 
 If WoW reports the addon as out of date, run `/dump (select(4, GetBuildInfo()))` in game and put that number on the `## Interface:` line of `LiveAHPrices.toc`. It is currently 16001.
 
-## Optional: API prices for when you're away from the AH
+## API prices for when you're away from the AH (no setup beyond uv)
 
-Uses [uv](https://docs.astral.sh/uv/). The script has no dependencies, so `uv run` just works.
-Run these commands in Git Bash from the addon folder:
+A GitHub Actions job fetches every auction house once an hour and publishes a compact snapshot as a GitHub release. The companion script just downloads the snapshot for your house, checks its sha256, and writes `Data/PriceData.lua`. You don't need a Blizzard API client.
+
+Uses [uv](https://docs.astral.sh/uv/). The script has no dependencies. In Git Bash, from the addon folder:
 
 ```bash
 cd "/d/BattlenetGames/World of Warcraft/_forever_/Interface/AddOns/LiveAHPrices"
+uv run companion/ah_sync.py download --list      # find your house id (add --all-regions for every region)
 ```
+
+1. Copy `.env.example` to `.env` and set `LIVEAH_HOUSE` (and `LIVEAH_REGION` if you're not on `us`). Or pass `--house 110 --region us`.
+2. Download. `download` is the default command, so plain `uv run companion/ah_sync.py` works too. `--watch` keeps it running and picks up each hourly update:
+   ```bash
+   uv run companion/ah_sync.py download --watch
+   ```
+3. Type `/reload` in game. **The very first download creates a new file, so fully restart WoW that one time:** the game can't see files that were created after it launched.
+
+If nothing changed since the last download, the file isn't rewritten. A failed or corrupted download never replaces your existing file. To use other hosting, set `LIVEAH_DATA_URL` to a folder URL that serves the same `manifest.json` and `*.json.gz` files.
+
+**Desktop launcher:** a copy of `ah_sync.py` on your Desktop doesn't get updates from `git pull` and has no `download` command. Point the shortcut or `.bat` at the script in this folder instead, for example `uv run "D:\BattlenetGames\World of Warcraft\_forever_\Interface\AddOns\LiveAHPrices\companion\ah_sync.py" download`. The script finds `.env` and `Data\` next to itself, wherever you run it from.
+
+## Advanced: sync with your own API key
+
+This fetches straight from the Blizzard API instead of the shared snapshot. Run these commands in Git Bash from the addon folder.
 
 1. Create a client at https://develop.battle.net/access/clients to get a client ID and secret.
 2. Copy `.env.example` to `.env` and fill in `BLIZZARD_CLIENT_ID` and `BLIZZARD_CLIENT_SECRET`. `.env` is gitignored, so it never gets pushed.
@@ -79,17 +96,31 @@ Any setting can also be passed as a flag (`--house 110 --ruleset 2 --region us`)
 
 `Data/PriceData.lua` is gitignored, so syncing never conflicts with `git pull`. The addon works fine when the file doesn't exist yet.
 
+## Maintainer: publishing the shared snapshot
+
+`.github/workflows/publish.yml` runs `ah_sync.py publish` at minute 17 of every hour (and on demand). It fetches houses for us, eu, kr, and tw, writes one `<region>-<house>.json.gz` per house with data and a `manifest.json` (`generated_at`, schema version, per-file sha256 and size, and the status of each region and house), validates them, and uploads them to the release tagged `data`, overwriting the previous assets. Houses with no listings are skipped. If a house or region fails, its last good file stays listed for up to 24 hours, marked `stale`. If nothing could be fetched, or validation fails, the job fails and uploads nothing.
+
+1. In the repo on GitHub: **Settings → Secrets and variables → Actions → New repository secret**. Add `BLIZZARD_CLIENT_ID` and `BLIZZARD_CLIENT_SECRET`. Keep credentials there and nowhere else: never in the repo, the release, or players' machines.
+2. Make the repo **public** (Settings → General → Danger Zone). Anonymous release downloads only work for public repos.
+3. **Actions → Publish AH data → Run workflow** for the first run. It creates the `data` release if it doesn't exist. Players then download from `https://github.com/a-stjohn/LiveAHPrices/releases/download/data/manifest.json`.
+4. GitHub disables scheduled workflows in public repos after 60 days without repository activity. If that happens, re-enable the workflow in the Actions tab or push a commit.
+
+To test locally, put the credentials in `.env`, then run `uv run companion/ah_sync.py publish --out dist`. The output folder must be empty.
+
+Before you share the data, check the Blizzard Developer API Terms of Use (linked from https://develop.battle.net) on redistributing data derived from the API.
+
 ## Development
 
 ```bash
 uv run tests/test_all.py   # fake API payloads -> ah_sync -> PriceData -> addon under a stubbed WoW API (Lua 5.1)
-                           # also tests /ahs search and benchmarks it on ~7.5k items
+                           # also tests /ahs search and benchmarks it on ~7.5k items, and the
+                           # publish -> manifest -> download path, all offline (no network, no credentials)
 ```
 
 ## Caveats
 
 - Blizzard hasn't officially documented the Forever API. The paths in `ah_sync.py` are the ones the community confirmed in November 2026, and they may change.
-- Every ruleset currently returns the same 15 houses (five Alliance, five Horde, five Blackwater). It's not yet clear which one matches the AH you use in game, so compare a few with `price` against what you see at the auctioneer.
+- Every ruleset currently returns the same 15 houses (five Alliance, five Horde, five Blackwater). The PvP / Normal / Roleplay labels that `download --list` shows come from a community mapping, not from the API. If prices don't match what you see at the auctioneer, check that you picked the house for your faction and your character's ruleset.
 - For non-commodity stacks, both sides treat the buyout as the price of the whole stack and divide it by the quantity. Herbs, ore, and cloth are commodities and use a true unit price.
 
 ## For other addons
