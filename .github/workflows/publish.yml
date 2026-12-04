@@ -1,0 +1,61 @@
+# Publishes the shared AH snapshot every hour as assets of the "data" GitHub release.
+# Players' `ah_sync.py download` fetches:
+#   https://github.com/<owner>/<repo>/releases/download/data/manifest.json  (+ <region>-<house>.json.gz)
+#
+# Setup (once): repo Settings -> Secrets and variables -> Actions -> add BLIZZARD_CLIENT_ID and
+# BLIZZARD_CLIENT_SECRET. The repo must be PUBLIC for anonymous release downloads.
+# Note: GitHub disables scheduled workflows in public repos after 60 days without repository activity;
+# re-enable it in the Actions tab (or push a commit) if that happens.
+name: Publish AH data
+
+on:
+  schedule:
+    - cron: "17 * * * *"   # hourly, off the :00 rush
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-ah-data
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Ensure the "data" release exists
+        run: |
+          if ! gh release view data >/dev/null 2>&1; then
+            gh release create data --title "AH data (updated hourly)" --latest=false \
+              --notes "Machine-generated auction house snapshots for LiveAHPrices. Assets are overwritten every hour."
+          fi
+
+      - name: Fetch previous manifest (lets failing houses keep their last good file)
+        run: gh release download data --pattern manifest.json --dir prev || echo "No previous manifest."
+
+      - name: Publish (fails, and nothing is uploaded, if validation fails)
+        env:
+          BLIZZARD_CLIENT_ID: ${{ secrets.BLIZZARD_CLIENT_ID }}
+          BLIZZARD_CLIENT_SECRET: ${{ secrets.BLIZZARD_CLIENT_SECRET }}
+        run: python companion/ah_sync.py publish --out dist --previous prev/manifest.json
+
+      - name: Upload assets (house files first, manifest last)
+        run: |
+          test -f dist/manifest.json
+          shopt -s nullglob
+          files=(dist/*.json.gz)
+          if [ ${#files[@]} -gt 0 ]; then
+            gh release upload data "${files[@]}" --clobber
+          fi
+          gh release upload data dist/manifest.json --clobber
