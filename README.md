@@ -2,11 +2,7 @@
 
 Adds auction house prices to item tooltips:
 
-```
-AH min        4s 50c
-AH market     4s 60c
-100 listed · live just now
-```
+<img width="243" height="132" alt="image" src="https://github.com/user-attachments/assets/5b7af486-07a0-41f8-8640-8f46bef53049" />
 
 Prices come from two sources, and the tooltip uses whichever is newer:
 
@@ -17,11 +13,7 @@ Prices come from two sources, and the tooltip uses whichever is newer:
 
 When you hover a stack (bags, bank, guild bank, mail, loot, trade), the prices are for the **whole stack**. Hold **Shift** to see the price of one item:
 
-```
-AH min (x20)        90s              AH min (each)       4s 50c
-AH market (x20)     92s       ⇧      AH market (each)    4s 60c
-100 listed · live just now · Shift: each
-```
+<img width="286" height="119" alt="image" src="https://github.com/user-attachments/assets/68a7a8ba-0f30-4f14-8576-e62ba815d786" />
 
 *min* is the cheapest buyout per unit. *market* is the average unit price of the cheapest 15% of listed units, which a single cheap troll listing can't skew much.
 
