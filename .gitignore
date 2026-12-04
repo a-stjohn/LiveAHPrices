@@ -6,3 +6,8 @@ __pycache__/
 *.pyc
 .venv/
 .env
+Data/.download-state.json
+
+# publish output (CI)
+dist/
+prev/

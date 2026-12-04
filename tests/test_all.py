@@ -3,6 +3,7 @@
 # dependencies = ["lupa"]
 # ///
 """End-to-end test: fake API payloads -> ah_sync -> PriceData.lua -> addon under stubbed WoW API (Lua 5.1).
+Also covers the shared-data path offline (publish -> manifest/sha256 -> download -> PriceData.lua).
 Also covers /ahs search (ranking, narrowing, async name loading, window) and benchmarks it on ~7.5k items."""
 import sys, time, tempfile
 from pathlib import Path
@@ -467,8 +468,337 @@ def bench_search():
     assert worst < 50 and typing < 25 and max(frame_ms) < 25, "search got slow"
 
 
+# --------------------------------------------------------------------------- shared data: publish / download
+# All offline: fake clients, a fake urlopen and a local folder standing in for the GitHub release.
+
+import io, json, shutil, urllib.error, urllib.request  # noqa: E402
+
+LM = "Fri, 27 Nov 2026 13:00:00 GMT"
+NOW = 1795784400 + 600
+BASE = "https://example.invalid/releases/download/data/"
+
+
+def _listings(n, price=100):
+    return [{"id": i, "item": {"id": 1000 + i}, "buyout": price + i, "quantity": 1} for i in range(n)]
+
+
+class FakePublishClient(FakeClient):
+    """spec[region] = Exception | {house_id: "FAKE" | payload dict | Exception}"""
+
+    def __init__(self, region, spec):
+        self.region, self.spec = region, spec
+
+    def houses(self, ruleset):
+        s = self.spec[self.region]
+        if isinstance(s, Exception):
+            raise s
+        return [{"id": hid, "name": f"House {hid}"} for hid in s]
+
+    def house(self, ruleset, house_id, if_modified_since=None):
+        v = self.spec[self.region][house_id]
+        if isinstance(v, Exception):
+            raise v
+        if v == "FAKE":
+            return FakeClient.house(self, ruleset, house_id, if_modified_since)
+        return v, LM
+
+
+def _spec(**over):
+    spec = {
+        "us": {110: "FAKE",
+               111: {"name": "Big", "auctions": _listings(300), "commodities": []},
+               112: {"name": "Hardcore", "commodities": []},                       # no "auctions" key at all
+               113: ah_sync.ApiError("HTTP 503 for x", status=503)},
+        "eu": {200: {"name": "EU", "auctions": [{"id": 1, "item": {"id": 5}, "bid": 9, "quantity": 1}] + _listings(5),
+                     "commodities": []}},
+        "kr": ah_sync.ApiError("HTTP 404 for /data/wow/ruleset/2/auctions/", status=404),
+        "tw": {},
+    }
+    spec.update(over)
+    return spec
+
+
+def _publish(out, spec, now=NOW, previous=None):
+    logs = []
+    code = ah_sync.publish(lambda r: FakePublishClient(r, spec), ah_sync.REGIONS, 2, out,
+                           previous=previous, now=now, log=logs.append)
+    return code, logs
+
+
+def _fetcher(folder: Path, calls=None):
+    def fetch(url):
+        assert url.startswith(BASE), url
+        if calls is not None:
+            calls.append(url[len(BASE):])
+        p = folder / url[len(BASE):]
+        if not p.is_file():
+            raise ah_sync.ApiError(f"HTTP 404 for {url}", status=404)
+        return p.read_bytes()
+    return fetch
+
+
+class _Resp:
+    def __init__(self, body):
+        self._body, self.headers = body, {}
+
+    def read(self, n=-1):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_retries():
+    sleeps = []
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) < 3:
+            raise ah_sync.ApiError("HTTP 503", status=503)
+        return "ok"
+    assert ah_sync.call_with_retries(flaky, retries=4, backoff=2, sleep=sleeps.append) == "ok"
+    assert sleeps == [2, 4], sleeps
+
+    sleeps.clear()
+    once = []
+
+    def throttled():
+        once.append(1)
+        if len(once) == 1:
+            raise ah_sync.ApiError("HTTP 429", status=429, retry_after="7")
+        return 1
+    ah_sync.call_with_retries(throttled, sleep=sleeps.append)
+    assert sleeps == [7.0], sleeps
+
+    sleeps.clear()
+    try:
+        ah_sync.call_with_retries(lambda: (_ for _ in ()).throw(ah_sync.ApiError("HTTP 404", status=404)),
+                                  sleep=sleeps.append)
+        raise AssertionError("404 should not be retried")
+    except ah_sync.ApiError as e:
+        assert e.status == 404 and sleeps == []
+
+    try:
+        ah_sync.call_with_retries(lambda: (_ for _ in ()).throw(urllib.error.URLError("down")),
+                                  retries=2, backoff=1, sleep=sleeps.append)
+        raise AssertionError("should give up")
+    except urllib.error.URLError:
+        assert sleeps == [1, 2], sleeps
+
+    # Real BlizzardClient.get path (fake urlopen): 503 with Retry-After, then success; trailing slash kept.
+    seen, sleeps = [], []
+
+    def fake_urlopen(req, timeout=None):
+        url = req.full_url
+        seen.append(url)
+        if url.startswith(ah_sync.TOKEN_URL):
+            return _Resp(json.dumps({"access_token": "fake-token", "expires_in": 3600}).encode())
+        if sum("auctions" in u for u in seen) == 1:
+            raise urllib.error.HTTPError(url, 503, "busy", {"Retry-After": "3"}, io.BytesIO(b"busy"))
+        return _Resp(json.dumps({"auctions": [{"id": 110, "name": "A"}]}).encode())
+    orig = urllib.request.urlopen
+    urllib.request.urlopen = fake_urlopen
+    try:
+        c = ah_sync.RetryingClient("fake-id", "fake-secret", "us", min_interval=0, sleep=sleeps.append)
+        assert c.houses(2) == [{"id": 110, "name": "A"}]
+    finally:
+        urllib.request.urlopen = orig
+    assert sleeps == [3.0], sleeps
+    assert "/data/wow/ruleset/2/auctions/?namespace=dynamic-forever-us" in seen[-1], seen[-1]
+    print("shared: retries/backoff OK")
+
+
+def test_compaction():
+    h, _ = ah_sync.fetch_house(FakeClient(), 2, 110, None)
+    a = ah_sync.encode_house_file("us", 2, h)
+    assert a == ah_sync.encode_house_file("us", 2, h), "encoding must be deterministic"
+    doc = ah_sync.decode_house_file(a)
+    assert doc["region"] == "us" and doc["house"]["items"] == h["items"]
+    # Same input -> byte-identical PriceData.lua whether it came from sync or from a downloaded file.
+    assert ah_sync.render_lua("us", 2, [doc["house"]], generated_at=NOW) == \
+        ah_sync.render_lua("us", 2, [h], generated_at=NOW)
+    for bad in (b"not gzip", a[:-5], ah_sync.gzip.compress(b'{"schema":1}'),
+                ah_sync.gzip.compress(json.dumps({"schema": 1, "region": "us", "ruleset": 2, "items": "1:2:3",
+                                                  "house": {"id": 1, "name": "x", "snapshot_at": 1}}).encode())):
+        try:
+            ah_sync.decode_house_file(bad)
+            raise AssertionError(f"accepted bad file {bad[:20]!r}")
+        except ValueError:
+            pass
+    print("shared: compaction OK")
+    return h
+
+
+def test_publish(tmp: Path):
+    d1 = tmp / "run1"
+    code, logs = _publish(d1, _spec())
+    assert code == 0, logs
+    m = json.loads((d1 / "manifest.json").read_text())
+    assert m["schema"] == 1 and m["generated_at"] == "2026-11-27T13:10:00Z" and m["generated_at_unix"] == NOW
+    assert sorted(p.name for p in d1.iterdir()) == ["eu-200.json.gz", "manifest.json", "us-110.json.gz", "us-111.json.gz"]
+    us = m["regions"]["us"]
+    assert us["status"] == "partial"
+    assert us["houses"]["112"]["status"] == "empty" and "file" not in us["houses"]["112"]
+    assert us["houses"]["113"]["status"] == "failed" and "503" in us["houses"]["113"]["error"]
+    assert m["regions"]["kr"]["status"] == "failed" and m["regions"]["kr"]["houses"] == {}
+    assert m["regions"]["tw"]["status"] == "empty"
+    assert m["regions"]["eu"]["houses"]["200"]["items"] == 5           # bid-only listing skipped
+    for reg in m["regions"].values():
+        for e in reg["houses"].values():
+            if e["status"] == "ok":
+                data = (d1 / e["file"]).read_bytes()
+                assert e["size"] == len(data) and e["sha256"] == ah_sync._sha256(data)
+    assert any(l.startswith("::warning::us 113") for l in logs) and any(l.startswith("::warning::kr") for l in logs)
+    assert ah_sync.validate_dist(d1, m) == []
+
+    # Run 2: 111 fails and eu's house list fails -> both keep their run-1 files (not re-uploaded), marked stale.
+    d2 = tmp / "run2"
+    spec = _spec(eu=ah_sync.ApiError("HTTP 500", status=500))
+    spec["us"][111] = urllib.error.URLError("timed out")
+    code, logs = _publish(d2, spec, now=NOW + 3600, previous=d1 / "manifest.json")
+    assert code == 0, logs
+    m2 = json.loads((d2 / "manifest.json").read_text())
+    assert sorted(p.name for p in d2.iterdir()) == ["manifest.json", "us-110.json.gz"]
+    e111 = m2["regions"]["us"]["houses"]["111"]
+    assert e111["stale"] and e111["sha256"] == us["houses"]["111"]["sha256"] and e111["fetched_at"] == NOW
+    assert m2["regions"]["eu"]["status"] == "failed" and m2["regions"]["eu"]["houses"]["200"]["stale"]
+
+    # Run 3: a house collapsing to <20% of its item count is treated as a bad response.
+    d3 = tmp / "run3"
+    spec = _spec()
+    spec["us"][111] = {"name": "Big", "auctions": _listings(10), "commodities": []}
+    code, logs = _publish(d3, spec, now=NOW + 3600, previous=d1 / "manifest.json")
+    m3 = json.loads((d3 / "manifest.json").read_text())
+    assert code == 0 and m3["regions"]["us"]["houses"]["111"]["stale"]
+    assert "suspicious" in m3["regions"]["us"]["houses"]["111"]["error"] and not (d3 / "us-111.json.gz").exists()
+
+    # Run 4: last good data is older than max_stale -> not carried forward any more.
+    d4 = tmp / "run4"
+    spec = _spec()
+    spec["us"][111] = ah_sync.ApiError("HTTP 503", status=503)
+    code, _ = _publish(d4, spec, now=NOW + 25 * 3600, previous=d1 / "manifest.json")
+    m4 = json.loads((d4 / "manifest.json").read_text())
+    assert code == 0 and m4["regions"]["us"]["houses"]["111"]["status"] == "failed"
+
+    # Everything fails -> exit 1 and NO manifest (the workflow must not upload).
+    d5 = tmp / "run5"
+    err = ah_sync.ApiError("HTTP 503", status=503)
+    code, logs = _publish(d5, {"us": err, "eu": err, "kr": err, "tw": err}, previous=d1 / "manifest.json")
+    assert code == 1 and not (d5 / "manifest.json").exists(), logs
+    # Leftovers in the output folder are refused; a tampered file fails validation.
+    assert _publish(d1, _spec())[0] == 1
+    bad = dict(m)
+    (d1 / "us-110.json.gz").write_bytes(b"x" + (d1 / "us-110.json.gz").read_bytes()[1:])
+    assert any("sha256" in e for e in ah_sync.validate_dist(d1, bad))
+    print("shared: publish/manifest/partial failures OK")
+
+
+def test_download(tmp: Path, sync_house: dict):
+    # Build a "release": run 1 everywhere, then run 2 uploaded on top (stale 111 keeps its run-1 asset).
+    d1, d2 = tmp / "pub1", tmp / "pub2"
+    assert _publish(d1, _spec())[0] == 0
+    spec = _spec()
+    spec["us"][111] = ah_sync.ApiError("HTTP 503", status=503)
+    assert _publish(d2, spec, now=NOW + 3600, previous=d1 / "manifest.json")[0] == 0
+    release = tmp / "release"
+    shutil.copytree(d1, release)
+    for f in d2.iterdir():
+        shutil.copy(f, release / f.name)
+
+    addon = tmp / "addon"
+    out = addon / "Data" / "PriceData.lua"
+    logs, calls = [], []
+    r = ah_sync.download(BASE, "us", [110], addon, fetch=_fetcher(release, calls), log=logs.append)
+    assert r == "created", r
+    # Byte-identical to what `sync` renders for the same API input (generatedAt = publish time).
+    assert out.read_text(encoding="utf-8") == ah_sync.render_lua("us", 2, [sync_house], generated_at=NOW + 3600)
+    assert not [p for p in out.parent.iterdir() if p.name.endswith(".tmp")]
+
+    calls.clear()
+    mtime = out.stat().st_mtime_ns
+    assert ah_sync.download(BASE, "us", [110], addon, fetch=_fetcher(release, calls), log=logs.append) == "unchanged"
+    assert calls == ["manifest.json"] and out.stat().st_mtime_ns == mtime
+    assert ah_sync.download(BASE, "us", [110], addon, fetch=_fetcher(release), log=logs.append, force=True) == "written"
+
+    # Stale house still downloads (its old asset matches the carried-forward sha256); empty house is skipped.
+    logs.clear()
+    assert ah_sync.download(BASE, "us", [111, 112, 110], addon, fetch=_fetcher(release), log=logs.append) == "written"
+    text = out.read_text(encoding="utf-8")
+    assert "defaultHouse = 111," in text and "[110] =" in text and "[112]" not in text
+    assert any("stale" in l for l in logs) and any("112" in l and "skipping" in l for l in logs)
+
+    def expect_error(kind, *a, **kw):
+        before = out.read_bytes()
+        try:
+            ah_sync.download(*a, **kw)
+            raise AssertionError("expected " + kind.__name__)
+        except kind as e:
+            msg = str(e)
+        assert out.read_bytes() == before, "existing PriceData.lua must be left untouched"
+        assert not [p for p in out.parent.iterdir() if p.name.endswith(".tmp")]
+        return msg
+
+    expect_error(ah_sync.DownloadError, BASE, "us", [112], addon, fetch=_fetcher(release), log=logs.append)
+    expect_error(ah_sync.DownloadError, BASE, "us", [999], addon, fetch=_fetcher(release), log=logs.append)
+    expect_error(ah_sync.DownloadError, BASE, "kr", [1], addon, fetch=_fetcher(release), log=logs.append)
+
+    bad = tmp / "tampered"
+    shutil.copytree(release, bad)
+    raw = bytearray((bad / "us-110.json.gz").read_bytes())
+    raw[20] ^= 0xFF
+    (bad / "us-110.json.gz").write_bytes(bytes(raw))
+    expect_error(ah_sync.ChecksumError, BASE, "us", [110], addon, fetch=_fetcher(bad), log=logs.append, force=True)
+
+    newer = tmp / "newer"
+    shutil.copytree(release, newer)
+    m = json.loads((newer / "manifest.json").read_text())
+    m["schema"] = 2
+    (newer / "manifest.json").write_text(json.dumps(m))
+    assert "Update the addon" in expect_error(ah_sync.DownloadError, BASE, "us", [110], addon,
+                                              fetch=_fetcher(newer), log=logs.append, force=True)
+
+    # Atomic write: if the final replace fails, the old file survives and no temp file is left behind.
+    orig = ah_sync.os.replace
+    ah_sync.os.replace = lambda *a: (_ for _ in ()).throw(OSError("disk full"))
+    try:
+        expect_error(OSError, BASE, "us", [110], addon, fetch=_fetcher(release), log=logs.append, force=True)
+    finally:
+        ah_sync.os.replace = orig
+
+    listing = ah_sync.format_listing(ah_sync._load_manifest((release / "manifest.json").read_bytes()), "us")
+    assert "110" in listing and "stale" in listing and "no listings" in listing
+    print("shared: download/verify/atomic write OK")
+
+
+def test_cli_defaults():
+    p = ah_sync.build_parser()
+    parse = lambda argv: p.parse_args(ah_sync._with_default_command(argv))  # noqa: E731
+    assert parse([]).cmd == "download"
+    a = parse(["--house", "110", "--region", "eu"])
+    assert a.cmd == "download" and a.house == [110] and a.dl_region == "eu"
+    assert parse(["sync"]).cmd == "sync"
+    a = parse(["--region", "eu", "sync", "--house", "111"])
+    assert a.cmd == "sync" and a.region == "eu" and a.house == [111]
+    assert parse(["publish", "--out", "x"]).out == "x"
+    print("shared: CLI defaults OK")
+
+
+def test_shared_data():
+    test_retries()
+    h = test_compaction()
+    test_cli_defaults()
+    with tempfile.TemporaryDirectory() as t:
+        test_publish(Path(t) / "p")
+        test_download(Path(t) / "d", h)
+
+
 if __name__ == "__main__":
     test_lua(test_python())
+    test_shared_data()
     test_search()
     bench_search()
     print("ALL TESTS PASSED")
