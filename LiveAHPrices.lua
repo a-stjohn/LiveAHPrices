@@ -7,7 +7,8 @@ local ADDON_NAME, ns = ...
 ns = ns or {}                  -- shared with Search.lua
 local MARKET_FRACTION = 0.15   -- must match ah_sync.py
 local LIVE_MAX_AGE = 14 * 86400
-local DB_SCHEMA = 2            -- 2: item (non-commodity) live prices fixed; older live rows are discarded
+local DB_SCHEMA = 3            -- 2: item (non-commodity) live prices fixed; older live rows are discarded
+                               -- 3: "none listed" rows from unfinished/wrong-kind searches are discarded
 
 local db                       -- SavedVariables: LiveAHPricesDB
 local apiItems = {}            -- [itemID] = { min, market, qty }
@@ -105,6 +106,23 @@ local function SaveLive(itemID, rows, totalQty)
     if ns.OnLiveSaved then ns.OnLiveSaved(itemID) end  -- lets the search index pick up new items
 end
 
+-- An empty result only means "none listed" once the client says the search has finished loading.
+-- The update events also fire before results arrive, which used to save "none listed" over good prices.
+local function HasFull(fn, arg)
+    if not fn then return true end                 -- client without the check: trust the event
+    local ok, full = pcall(fn, arg)
+    return ok and not IsSecret(full) and full == true
+end
+
+-- Item searches never return commodities (herbs, ore, leather, cloth...), so an empty item search
+-- for one says nothing about whether it is listed.
+local function IsCommodity(itemKey)
+    local fn, status = C_AuctionHouse.GetItemCommodityStatus, Enum.ItemCommodityStatus
+    if not fn or not status then return false end
+    local ok, s = pcall(fn, itemKey)
+    return ok and not IsSecret(s) and s == status.Commodity
+end
+
 local function OnCommodityResults(itemID)
     if not itemID or IsSecret(itemID) then return end
     local rows = {}
@@ -116,6 +134,7 @@ local function OnCommodityResults(itemID)
     if total == 0 then
         for _, r in ipairs(rows) do total = total + r[2] end
     end
+    if #rows == 0 and (total > 0 or not HasFull(C_AuctionHouse.HasFullCommoditySearchResults, itemID)) then return end
     SaveLive(itemID, rows, total)
 end
 
@@ -133,6 +152,7 @@ local function OnItemResults(itemKey)
             total = total + qty
         end
     end
+    if #rows == 0 and (IsCommodity(itemKey) or not HasFull(C_AuctionHouse.HasFullItemSearchResults, itemKey)) then return end
     SaveLive(itemKey.itemID, rows, total)
 end
 
@@ -318,8 +338,12 @@ frame:SetScript("OnEvent", function(_, event, arg1)
         LiveAHPricesDB = LiveAHPricesDB or {}
         db = LiveAHPricesDB
         db.live = db.live or {}
-        if (db.schema or 1) < DB_SCHEMA then
-            wipe(db.live)                -- live rows from older versions may be wrong; the API snapshot covers them
+        local schema = db.schema or 1
+        if schema < DB_SCHEMA then
+            -- live rows from older versions may be wrong; the API snapshot covers them
+            for id, row in pairs(db.live) do
+                if schema < 2 or row[3] == 0 then db.live[id] = nil end
+            end
             db.schema = DB_SCHEMA
         end
         local cutoff = time() - LIVE_MAX_AGE

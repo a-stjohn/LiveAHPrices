@@ -237,7 +237,7 @@ def test_lua(price_lua: str):
     lua3.eval("function(src) return loadstring(src) end")(addon)("LiveAHPrices")
     lua3.globals().fire("ADDON_LOADED", "LiveAHPrices")
     db3 = lua3.globals().LiveAHPricesDB
-    assert db3.schema == 2 and db3.live[7777] is None, "old live rows should be dropped"
+    assert db3.schema == 3 and db3.live[7777] is None, "old live rows should be dropped"
     lua3.execute("LiveAHPricesDB.live[7777] = { 269900, 269900, 6, time() }")
     lua3.globals().fire("ADDON_LOADED", "LiveAHPrices")
     assert db3.live[7777] is not None, "current-schema live rows must be kept"
@@ -268,6 +268,64 @@ def test_lua(price_lua: str):
     lua3.execute("C_CurrencyInfo = { GetCoinTextureString = function(c) return 'NS' .. c end }")
     assert "NS500" in lua3.globals().hover(2447)
     print("lua: addon OK")
+
+
+# --------------------------------------------------------------------------- empty / unloaded live results
+
+def test_empty_live_results():
+    """Regression: Rugged Leather (8170, a commodity) showed "none listed (live)" over a good API price
+    while 5,938 were on the AH. An empty search result must only count as "sold out" when the client
+    says the search finished and it was the right kind of search (commodity vs item)."""
+    lua = lupa_mod.LuaRuntime(unpack_returned_tuples=True)
+    lua.execute(STUBS)
+    lua.execute('LiveAHPrices_Data = { generatedAt = time(), defaultHouse = 110, houses = { [110] = '
+                '{ name = "Alliance Auction House", snapshotAt = time() - 60, items = "8170:1206:1381:4978:162" } } }')
+    lua.execute(r"""
+      Enum.ItemCommodityStatus = { Unknown = 0, Item = 1, Commodity = 2 }
+      ah = { loaded = false, rows = {} }   -- fake AH state for commodity 8170
+      C_AuctionHouse = {
+        GetItemCommodityStatus = function(key) return key.itemID == 8170 and 2 or 1 end,
+        HasFullCommoditySearchResults = function(id) return ah.loaded end,
+        HasFullItemSearchResults = function(key) return true end,
+        GetNumCommoditySearchResults = function(id) return ah.loaded and #ah.rows or 0 end,
+        GetCommoditySearchResultInfo = function(id, i) return ah.rows[i] end,
+        GetCommoditySearchResultsQuantity = function(id)
+          local n = 0 for _, r in ipairs(ah.loaded and ah.rows or {}) do n = n + r.quantity end return n end,
+        GetNumItemSearchResults = function(key) return 0 end,   -- item search never returns commodities
+        GetItemSearchResultInfo = function(key, i) end,
+      }
+      LiveAHPricesDB = { schema = 2, live = {
+        [8170] = { 0, 0, 0, time() },          -- bad row saved by an older version
+        [2447] = { 450, 460, 100, time() },    -- good row, must survive the migration
+      } }
+    """)
+    lua.eval("function(src) return loadstring(src, 'LiveAHPrices.lua') end")((ROOT / "LiveAHPrices.lua").read_text())("LiveAHPrices")
+    g = lua.globals()
+    g.fire("ADDON_LOADED", "LiveAHPrices")
+    db = g.LiveAHPricesDB
+    assert db.schema == 3 and db.live[8170] is None and db.live[2447] is not None, "bad 'none listed' rows are dropped once"
+
+    def tip():
+        return g.hover(8170)
+
+    api = "AH min | 0g12s06c"
+    assert api in tip() and "API" in tip(), tip()
+    # an item-search event for a commodity has no rows, but that says nothing about the commodity
+    g.fire("ITEM_SEARCH_RESULTS_UPDATED", lua.table_from({"itemID": 8170}))
+    assert api in tip() and "none listed" not in tip(), "item search must not mark a commodity sold out:\n" + tip()
+    # commodity search event that fires before the results have loaded
+    g.fire("COMMODITY_SEARCH_RESULTS_UPDATED", 8170)
+    assert api in tip() and "none listed" not in tip(), "unloaded commodity search must not be saved:\n" + tip()
+    # results arrive: live price wins
+    lua.execute("ah.loaded = true; ah.rows = { {unitPrice=1379, quantity=5938} }")
+    g.fire("COMMODITY_SEARCH_RESULTS_UPDATED", 8170)
+    t = tip()
+    assert "AH min | 0g13s79c" in t and "5938 listed" in t and "live just now" in t, t
+    # genuinely sold out (search complete, nothing listed) is still reported
+    lua.execute("ah.rows = {}")
+    g.fire("COMMODITY_SEARCH_RESULTS_UPDATED", 8170)
+    assert "none listed (live" in tip(), tip()
+    print("lua: empty/unloaded live results OK")
 
 
 # --------------------------------------------------------------------------- /ahs search
@@ -798,6 +856,7 @@ def test_shared_data():
 
 if __name__ == "__main__":
     test_lua(test_python())
+    test_empty_live_results()
     test_shared_data()
     test_search()
     bench_search()
