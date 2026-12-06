@@ -36,6 +36,27 @@ Type `/ahs` to open a search window, or `/ahs silk` to search right away. It sea
 
 The price data only has item ids, so the addon gets item names from the game client. It does this once per session, in the background, starting a few seconds after login, using about 3 ms per frame for a few frames. Items the client hasn't cached are fetched from the server and show up in results as they arrive; the status line shows progress. After that, each search is a single pass over about 7,000 names: about 2–3 ms for a fresh search and well under 1 ms per extra letter you type, since typing more only re-checks the previous matches.
 
+## Gold per hour: `/gph`
+
+Type `/gph` to show or hide a small, movable tracker:
+
+```
+Gold / hour                    [+][x]
+45g 20s per hour
+1h 12m played · 54g 24s total
+```
+
+Click **+** to see how it gets there: coin looted, the value of looted items (the most valuable 8 listed with counts, the rest summed), and money it deliberately leaves out. Each item shows its **AH** and **Vendor** value side by side. The white one is what's counted. A **green** vendor value means vendoring pays at least as much as the AH would after its 5% cut, so it isn't worth listing. Hover an item for its price tooltip; shift-click to link it in chat. **Pause**, **Reset** (click twice to confirm) and the details are also available as `/gph pause`, `/gph reset` and `/gph details`.
+
+What it counts:
+
+- **Coin**: money you gain away from a vendor, mailbox, AH or trade window: looted coin, quest rewards, your share of group loot.
+- **Looted items** ("You receive loot: ..."), valued at the AH *market* price, or the vendor price when none are listed. Values follow the latest price data, so they update when a new snapshot lands. Items with neither price count as zero.
+
+What it shows but doesn't count: vendor sales and repairs (what you sell was already counted when you looted it), mail/AH/trade money (moving gold isn't farming it), and other spending like flights or training.
+
+Time only runs while you're logged in and not paused. Each character keeps its own session through `/reload` and logouts, so start a farm with `/gph reset`. AH values don't subtract the 5% AH cut.
+
 ## Install (clone straight into AddOns)
 
 ```powershell
@@ -113,7 +134,7 @@ Before you share the data, check the Blizzard Developer API Terms of Use (linked
 
 ```bash
 uv run tests/test_all.py   # fake API payloads -> ah_sync -> PriceData -> addon under a stubbed WoW API (Lua 5.1)
-                           # also tests /ahs search and benchmarks it on ~7.5k items, and the
+                           # also tests /ahs search (benchmarked on ~7.5k items), /gph gold per hour, and the
                            # publish -> manifest -> download path, all offline (no network, no credentials)
 ```
 
