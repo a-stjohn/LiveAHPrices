@@ -1,10 +1,11 @@
 ## Interface: 16001
 ## Title: Live AH Prices
-## Notes: Shows auction house prices in item tooltips, and /ahs to search them (WoW: Forever).
+## Notes: Shows auction house prices in item tooltips, and /ahs to search them, /gph for gold per hour (WoW: Forever).
 ## Author: You
-## Version: 0.2.0
+## Version: 0.3.0
 ## SavedVariables: LiveAHPricesDB
 
 Data\PriceData.lua
 LiveAHPrices.lua
 Search.lua
+Gph.lua

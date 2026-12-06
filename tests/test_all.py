@@ -4,7 +4,8 @@
 # ///
 """End-to-end test: fake API payloads -> ah_sync -> PriceData.lua -> addon under stubbed WoW API (Lua 5.1).
 Also covers the shared-data path offline (publish -> manifest/sha256 -> download -> PriceData.lua).
-Also covers /ahs search (ranking, narrowing, async name loading, window) and benchmarks it on ~7.5k items."""
+Also covers /ahs search (ranking, narrowing, async name loading, window) and benchmarks it on ~7.5k items,
+and the /gph gold-per-hour tracker (loot/money accounting, time, window)."""
 import sys, time, tempfile
 from pathlib import Path
 
@@ -368,17 +369,19 @@ UNCACHED = {3858: "Mithril Ore"}       # client has to ask the server
 NEVER = {99999}                        # server says the item doesn't exist
 
 
-def load_search_runtime(items: dict):
+def load_search_runtime(items: dict, files=("LiveAHPrices.lua", "Search.lua"), blob=None, extra=""):
     lua = lupa_mod.LuaRuntime(unpack_returned_tuples=True)
     lua.execute(STUBS)
     lua.execute(SEARCH_STUBS)
-    blob = ";".join(f"{i}:100:120:5:1" for i in sorted(items))
+    if extra:
+        lua.execute(extra)
+    blob = blob or ";".join(f"{i}:100:120:5:1" for i in sorted(items))
     lua.execute(f'LiveAHPrices_Data = {{ generatedAt = 1795784400, defaultHouse = 110, houses = {{ [110] = '
                 f'{{ name = "Alliance Auction House", snapshotAt = 1795784400, items = "{blob}" }} }} }}')
     g = lua.globals()
     loader = lua.eval("function(src, name) return loadstring(src, name) end")
     ns = lua.table()
-    for fname in ("LiveAHPrices.lua", "Search.lua"):
+    for fname in files:
         chunk = loader((ROOT / fname).read_text(), fname)
         assert chunk, f"{fname} failed to compile"
         chunk("LiveAHPrices", ns)
@@ -524,6 +527,166 @@ def bench_search():
     print("bench: full-scan query: " + ", ".join(report))
     print(f"bench: typing {word!r}: {typing:.2f}ms per keystroke")
     assert worst < 50 and typing < 25 and max(frame_ms) < 25, "search got slow"
+
+
+# --------------------------------------------------------------------------- /gph gold per hour
+
+GPH_STUBS = r"""
+local wall = time()
+function time() return wall end
+function wait(sec) wall = wall + sec; advance(sec) end      -- wall clock and GetTime together
+money = 100000
+function GetMoney() return money end
+function earn(c) money = money + c; fire("PLAYER_MONEY") end
+function UnitName() return "Farmer" end
+function GetRealmName() return "Forever" end
+LOOT_ITEM_SELF = "You receive loot: %s."
+LOOT_ITEM_SELF_MULTIPLE = "You receive loot: %sx%d."
+sellPrices = { [2447] = 10, [2589] = 13, [4306] = 150, [5000] = 97 }
+C_Item.GetItemInfo = function(id)
+  local n = itemNames[id]
+  if n then return n, "|cffffffff|Hitem:" .. id .. "::::|h[" .. n .. "]|h|r", 1, 1, 1, "", "", 20, "", 134400, sellPrices[id] end
+end
+function link(id, name) return "|cffffffff|Hitem:" .. id .. "::::::::60:::::|h[" .. name .. "]|h|r" end
+function loot(id, name, n) fire("CHAT_MSG_LOOT", "You receive loot: " .. link(id, name) .. (n and ("x" .. n) or "") .. ".") end
+"""
+
+
+def test_gph():
+    # 2447: AH market 6s; 2589: none listed (vendor 13c); 4306: AH market 12s; 9999: no price at all
+    blob = "2447:500:600:100:5;2589:0:0:0:0;4306:1100:1200:30:3;5000:90:100:40:4"
+    lua, g, ns = load_search_runtime({}, files=("LiveAHPrices.lua", "Gph.lua"), blob=blob, extra=GPH_STUBS)
+    for i, n in {2447: "Peacebloom", 2589: "Linen Cloth", 4306: "Silk Cloth", 9999: "Quest Thing", 5000: "Light Leather"}.items():
+        g.itemNames[i] = n
+    G = ns.Gph
+    fire = g.fire
+    same = lua.eval("rawequal")
+    slash = g.SlashCmdList.LIVEAHPRICESGPH
+    slash("")
+    assert "logged in" in str(g.printed[len(g.printed)]), "before login there's no session"
+    fire("ADDON_LOADED", "LiveAHPrices")
+    fire("PLAYER_LOGIN")
+    s = G.Session()
+    assert s.coin == 0 and s.elapsed == 0 and not s.paused
+    assert same(g.LiveAHPricesDB.gph["Farmer-Forever"], s)
+
+    # loot parsing: single, multiple, other players, numbered-arg locales, count-first locales
+    pat, first = G.ToPattern("Vous recevez le butin : %s.")
+    assert pat == "^Vous recevez le butin : (.+)%.$" and not first, pat
+    pat, first = G.ToPattern("%2$d x %1$s erhalten.")
+    assert first and lua.eval("string.match")("3 x [Foo] erhalten.", pat) == ("3", "[Foo]"), pat
+
+    g.wait(900)
+    g.loot(2447, "Peacebloom", 5)                 # 5 x 6s = 30s
+    g.loot(2589, "Linen Cloth")                   # none on AH -> vendor 13c
+    g.loot(2589, "Linen Cloth", 2)
+    g.loot(9999, "Quest Thing")                   # no value
+    g.loot(5000, "Light Leather", 2)              # AH 1s each, vendor 97c
+    fire("CHAT_MSG_LOOT", "Bob receives loot: " + g.link(4306, "Silk Cloth") + "x20.")   # not ours
+    g.earn(5000)                                  # looted 50s
+    fire("MERCHANT_SHOW")
+    g.earn(300)                                   # sold greys: not counted
+    g.earn(-2000)                                 # repair: not counted
+    fire("MERCHANT_CLOSED")
+    g.earn(-50)                                   # money right after closing still belongs to the vendor
+    g.wait(5)
+    g.earn(-100)                                  # flight
+    fire("MAIL_SHOW")
+    g.earn(1000000)                               # AH sale collected from the mailbox
+    fire("MAIL_CLOSED")
+    g.wait(895)                                   # 30 minutes in total
+    t = G.Totals()
+    assert s["items"][2447] == 5 and s["items"][2589] == 3 and s["items"][9999] == 1 and s["items"][4306] is None
+    assert t.coin == 5000 and t.itemValue == 5 * 600 + 2 * 100 + 3 * 13 and t.itemCount == 11, (t.coin, t.itemValue)
+    assert s.vendorIn == 300 and s.vendorOut == 2050 and s.spent == 100 and s.transferIn == 1000000
+    assert t.elapsed == 1800 and t.total == 8239 and t.rate == 16478, (t.elapsed, t.total, t.rate)
+    items = t["items"]
+    assert [items[i].id for i in range(1, 5)] == [2447, 5000, 2589, 9999]
+    assert items[1].ah == 600 and items[1].vendor == 10 and items[3].src == "vendor" and items[4].src is None
+    assert g.LiveAHPrices_GetGoldPerHour() == (16478, 8239, 1800)
+
+    # window: /gph toggles it, + opens the breakdown
+    slash("")
+    f = g.LiveAHPricesGphFrame
+    assert f.shown and g.LiveAHPricesDB.gphUI.shown
+    assert f.rate.text.startswith("1g65s00c"), f.rate.text           # 16478c rounded to the silver
+    assert "30m 00s played" in f.sub.text and "0g82s39c total" in f.sub.text, f.sub.text
+    assert not f.pause.shown and f.toggle.text == "+"
+    f.toggle.scripts.OnClick(f.toggle)
+    assert f.toggle.text == "-" and f.pause.shown and f.reset.shown
+    rows = [(r.left.text, r.mid.text if r.mid.shown else "", r.right.text) for r in f.rows.values() if r.shown]
+    print("--- /gph details")
+    for left, mid, right in rows:
+        print(f"  {left:<60} {mid:>12} {right}")
+    assert rows[0] == ("Coin looted", "", "0g50s00c")
+    assert rows[1] == ("Items looted (11)", "", "0g32s39c")
+    assert rows[2] == ("", "|cffffd100AH|r", "|cffffd100Vendor|r")
+    # AH counts, vendor shown dimmed
+    assert "[Peacebloom]" in rows[3][0] and rows[3][0].endswith(" x5") and rows[3][1:] == ("0g30s00c", "|cff9999990g00s50c|r")
+    # vendor pays 97c vs 100c on the AH: after the 5% cut vendoring is as good -> green
+    assert "[Light Leather]" in rows[4][0] and rows[4][1:] == ("0g02s00c", "|cff40ff400g01s94c|r"), rows[4]
+    # nothing on the AH: vendor counts
+    assert "[Linen Cloth]" in rows[5][0] and rows[5][1:] == ("|cff999999-|r", "0g00s39c"), rows[5]
+    assert "[Quest Thing]" in rows[6][0] and rows[6][1:] == ("|cff999999-|r", "|cff999999-|r")
+    assert rows[7][0].endswith("Not counted|r")
+    assert rows[8][0] == "Vendor sales, repairs" and "+0g03s00c" in rows[8][2] and "0g20s50c" in rows[8][2]
+    assert rows[9][0] == "Mail, AH, trade" and rows[10] == ("Other spending", "", "|cffff7070-|r0g01s00c")
+    r = f.rows[4]
+    r.scripts.OnEnter(r)
+    assert g.GameTooltip.itemID == 2447
+    r.scripts.OnClick(r)
+    assert "Hitem:2447" in g.clicked
+
+    # more than 8 kinds of item: the rest are summed in one row
+    for i in range(10):
+        g.loot(20000 + i, f"Junk {i}")
+    G.Refresh()
+    rows = [r.left.text for r in f.rows.values() if r.shown]
+    assert any("+ 6 more" in x for x in rows), rows
+
+    # pause: no time, loot or coin counted
+    f.pause.scripts.OnClick(f.pause)
+    assert s.paused and f.pause.text == "Resume" and "Paused" in f.sub.text
+    before = G.Totals().total
+    g.wait(600)
+    g.loot(2447, "Peacebloom", 50)
+    g.earn(99999)
+    assert G.Totals().elapsed == 1800 and G.Totals().total == before
+    f.pause.scripts.OnClick(f.pause)
+    assert not s.paused
+
+    # logged out time never counts; the session survives logout/reload
+    g.wait(60)
+    fire("PLAYER_LOGOUT")
+    assert s.elapsed == 1860 and s.since is None
+    g.wait(36000)
+    fire("PLAYER_LOGIN")
+    assert same(G.Session(), s)
+    g.wait(40)
+    assert G.Totals().elapsed == 1900
+
+    # reset needs a second click within 3 seconds
+    f.reset.scripts.OnClick(f.reset)
+    assert same(G.Session(), s) and f.reset.text == "Sure?"
+    g.wait(4)
+    G.Refresh()
+    assert f.reset.text == "Reset"
+    f.reset.scripts.OnClick(f.reset)
+    f.reset.scripts.OnClick(f.reset)
+    s2 = G.Session()
+    assert not same(s2, s) and s2.coin == 0 and len(list(s2["items"].keys())) == 0 and G.Totals().elapsed == 0
+    assert same(g.LiveAHPricesDB.gph["Farmer-Forever"], s2)
+
+    # slash commands
+    slash("pause")
+    assert s2.paused
+    slash("resume")
+    assert not s2.paused
+    slash("hide")
+    assert not f.shown and not g.LiveAHPricesDB.gphUI.shown
+    slash("bogus")
+    assert "/gph reset" in str(g.printed[len(g.printed)])
+    print("lua: gold per hour OK")
 
 
 # --------------------------------------------------------------------------- shared data: publish / download
@@ -860,4 +1023,5 @@ if __name__ == "__main__":
     test_shared_data()
     test_search()
     bench_search()
+    test_gph()
     print("ALL TESTS PASSED")
