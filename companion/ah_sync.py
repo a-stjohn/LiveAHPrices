@@ -89,8 +89,8 @@ ADDON_DIR = Path(__file__).resolve().parent.parent
 class ApiError(RuntimeError):
     def __init__(self, message: str, status: int | None = None, retry_after: str | None = None):
         super().__init__(message)
-        self.status = status            # HTTP status code, when there was one
-        self.retry_after = retry_after  # Retry-After header value, if any
+        self.status = status
+        self.retry_after = retry_after
 
 
 def load_dotenv(path: Path) -> None:
@@ -482,8 +482,7 @@ def call_with_retries(fn, retries: int = 4, backoff: float = 2.0, max_delay: flo
 
 
 class RetryingClient(BlizzardClient):
-    """BlizzardClient plus a request throttle and retries with backoff. Used by `publish`;
-    `sync` keeps the plain client so its behaviour is unchanged."""
+    """BlizzardClient plus a request throttle and retries with backoff. Used by `publish`."""
 
     def __init__(self, *args, retries: int = 4, backoff: float = 2.0, min_interval: float = 0.2,
                  sleep=time.sleep, log=None, **kwargs):
@@ -719,7 +718,7 @@ def publish(make_client, regions, ruleset: int, out_dir: Path, previous=None, no
         manifest["regions"][region] = reg
         try:
             client = make_client(region)
-            index = client.houses(ruleset)  # /data/wow/ruleset/{id}/auctions/ (trailing slash)
+            index = client.houses(ruleset)
             house_ids = sorted({int(h["id"]) for h in index if isinstance(h, dict) and h.get("id") is not None})
         except Exception as e:
             reason = _short_error(e)

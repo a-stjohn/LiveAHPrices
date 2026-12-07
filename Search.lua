@@ -178,7 +178,6 @@ local function Work(budgetMs)
 
     if #tailIds > 0 then
         Merge(budgetMs and MERGE_CHUNK or #tailIds)
-        -- Refresh an open search at most a few times a second while names stream in.
         if OnIndexChanged and (#tailIds == 0 or now - lastRefresh >= REFRESH_INTERVAL) then
             lastRefresh = now
             OnIndexChanged()
@@ -401,7 +400,6 @@ local function UpdateRows()
             row:Hide()
         end
     end
-    -- scroll position indicator
     if total > ROWS then
         local trackH = ROWS * ROW_H
         local thumbH = max(16, trackH * ROWS / total)
@@ -496,7 +494,6 @@ local function BuildUI()
     box:HookScript("OnEscapePressed", function() f:Hide() end)
     f.box = box
 
-    -- column headers
     local list = CreateFrame("Frame", nil, f)
     list:SetPoint("TOPLEFT", 14, -78)
     list:SetSize(492, ROWS * ROW_H)

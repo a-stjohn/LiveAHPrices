@@ -106,8 +106,8 @@ local function SaveLive(itemID, rows, totalQty)
     if ns.OnLiveSaved then ns.OnLiveSaved(itemID) end  -- lets the search index pick up new items
 end
 
--- An empty result only means "none listed" once the client says the search has finished loading.
--- The update events also fire before results arrive, which used to save "none listed" over good prices.
+-- An empty result only means "none listed" once the client says the search has finished loading:
+-- the update events also fire before the results arrive.
 local function HasFull(fn, arg)
     if not fn then return true end                 -- client without the check: trust the event
     local ok, full = pcall(fn, arg)
@@ -229,9 +229,8 @@ local function RawStackCount(tooltip)
     return 1
 end
 
--- Items that can't stack (bags, quivers, ammo pouches, gear) are always priced as one item.
--- GetInventoryItemCount on an equipped bag slot returns what's *inside* the bag (e.g. 2,750 arrows
--- for an ammo pouch), which used to multiply the pouch's price by its contents.
+-- Items that can't stack are always priced as one: GetInventoryItemCount on an equipped bag slot
+-- returns what's *inside* the bag (e.g. 2,750 arrows for an ammo pouch).
 local function GetStackCount(tooltip, itemID)
     local max = MaxStack(itemID)
     if max and max <= 1 then return 1 end

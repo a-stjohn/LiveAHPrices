@@ -655,8 +655,24 @@ def test_gph():
     f.pause.scripts.OnClick(f.pause)
     assert not s.paused
 
+    # the logout countdown stops the clock; cancelling it gives that time back
+    fire("PLAYER_CAMPING")
+    g.wait(10)
+    assert G.Totals().elapsed == 1800
+    fire("LOGOUT_CANCEL")
+    assert G.Totals().elapsed == 1810
+    # a cancel we never hear about: the clock catches up once the countdown is long over
+    fire("PLAYER_CAMPING")
+    g.wait(31)
+    g.tick(70)                      # a full 1s OnUpdate tick
+    assert G.Totals().elapsed == 1841
+    g.wait(19)
+    assert G.Totals().elapsed == 1860
+
     # logged out time never counts; the session survives logout/reload
-    g.wait(60)
+    fire("PLAYER_CAMPING")
+    g.wait(20)
+    assert G.Totals().elapsed == 1860
     fire("PLAYER_LOGOUT")
     assert s.elapsed == 1860 and s.since is None
     g.wait(36000)

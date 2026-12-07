@@ -1,18 +1,7 @@
 -- Live AH Prices: gold per hour (/gph)
--- A small on-screen tracker for farming: what you've picked up, valued at AH prices, per hour played.
---
--- Counted in the total:
---   * Coin: money you gain away from a vendor, mailbox, auction house or trade window
---     (looted coin, quest rewards...).
---   * Looted items ("You receive loot: ..."), each valued at its AH market price, or at its vendor
---     price when none are listed. Values follow the latest prices, so they move when new data lands.
---     The details show both prices side by side, so you can see what isn't worth listing.
--- Shown in the details but NOT counted:
---   * Vendor sales and repairs: what you sell was already counted when you looted it.
---   * Mail, AH and trade money: moving gold around isn't farming it.
---   * Other spending (flights, training...).
--- Time only runs while you're logged in and not paused. The session survives /reload and logging
--- out (offline time never counts); /gph reset starts a new one.
+-- Counted: coin gained away from a vendor/mailbox/AH/trade window, plus looted items at their AH market
+-- price (vendor price when none are listed). Vendor sales are excluded because the items were already
+-- counted when looted; mail/AH/trade money is excluded because moving gold isn't farming it.
 
 local ADDON_NAME, ns = ...
 ns = ns or {}
@@ -34,6 +23,8 @@ local session                  -- db.gph[character], the running session
 local lastMoney                -- GetMoney() at the last PLAYER_MONEY
 local ui, Refresh
 local resetArmedAt             -- the Reset button needs a second click within 3s
+local campedAt                 -- time() the logout/exit countdown started; the clock is stopped meanwhile
+local CAMP_MAX    = 30         -- the countdown is 20s: still here after this means it was cancelled
 
 local function IsSecret(v)
     return issecretvalue ~= nil and issecretvalue(v)
@@ -86,8 +77,24 @@ end
 local function SetPaused(paused)
     if not session then return end
     Checkpoint()
+    campedAt = nil
     session.paused = paused
     session.since = (not paused) and time() or nil
+end
+
+-- Logging out (or exiting) stops the clock as soon as the countdown starts.
+local function StartCamping()
+    if not session or session.paused or campedAt then return end
+    Checkpoint()
+    campedAt = session.since or time()
+    session.since = nil
+end
+
+-- The countdown was cancelled: the player never left, so that time counts after all.
+local function StopCamping()
+    if not campedAt then return end
+    if session and not session.paused then session.since = campedAt end
+    campedAt = nil
 end
 
 local function Reset()
@@ -205,7 +212,6 @@ end
 local function Totals()
     local list, itemValue, itemCount = {}, 0, 0
     for id, n in pairs(session.items) do
-        -- counted at the AH market price, or the vendor price when none are listed
         local ah, vendor = ItemPrices(id)
         local each = ah or vendor or 0
         list[#list + 1] = { id = id, n = n, ah = ah, vendor = vendor, each = each, total = each * n,
@@ -578,6 +584,9 @@ ns.Gph = {
 local ev = CreateFrame("Frame")
 ev:RegisterEvent("PLAYER_LOGIN")
 ev:RegisterEvent("PLAYER_LOGOUT")
+for _, event in ipairs({ "PLAYER_CAMPING", "PLAYER_QUITING", "LOGOUT_CANCEL" }) do
+    pcall(ev.RegisterEvent, ev, event)
+end
 ev:RegisterEvent("PLAYER_MONEY")
 ev:RegisterEvent("CHAT_MSG_LOOT")
 for event in pairs(WINDOW_EVENTS) do
@@ -604,8 +613,13 @@ ev:SetScript("OnEvent", function(_, event, arg1)
             ui = ui or BuildUI()
             ui:Show()
         end
+    elseif event == "PLAYER_CAMPING" or event == "PLAYER_QUITING" then
+        StartCamping()
+    elseif event == "LOGOUT_CANCEL" then
+        StopCamping()
     elseif event == "PLAYER_LOGOUT" then
         Checkpoint()
+        campedAt = nil
         if session then session.since = nil end
     end
 end)
@@ -615,6 +629,7 @@ ev:SetScript("OnUpdate", function(_, dt)
     acc = acc + (dt or 0)
     if acc < TICK then return end
     acc = 0
+    if campedAt and time() - campedAt > CAMP_MAX then StopCamping() end   -- cancel we didn't hear about
     Checkpoint()
     Refresh()
 end)
