@@ -1,7 +1,7 @@
 -- Live AH Prices: gold per hour (/gph)
 -- Counted: coin gained away from a vendor/mailbox/AH/trade window, plus looted items at their AH market
--- price (vendor price when none are listed). Vendor sales are excluded because the items were already
--- counted when looted; mail/AH/trade money is excluded because moving gold isn't farming it.
+-- price (vendor price for grey items or when none are listed). Vendor sales are excluded because the
+-- items were already counted when looted; mail/AH/trade money is excluded because moving gold isn't farming it.
 
 local ADDON_NAME, ns = ...
 ns = ns or {}
@@ -194,19 +194,29 @@ end
 
 -------------------------------------------------------------------------------- valuation
 
-local function SellPrice(id)
+-- Vendor sell price and quality (0 = poor/grey) of one item.
+local function SellInfo(id)
     local getInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
     if not getInfo then return nil end
-    local ok, sell = pcall(function() return (select(11, getInfo(id))) end)
-    if ok and type(sell) == "number" and not IsSecret(sell) then return sell end
+    local ok, quality, sell = pcall(function()
+        local r = { getInfo(id) }
+        return r[3], r[11]
+    end)
+    if not ok then return nil end
+    if type(sell) ~= "number" or IsSecret(sell) then sell = nil end
+    if type(quality) ~= "number" or IsSecret(quality) then quality = nil end
+    return sell, quality
 end
 
 -- AH market price and vendor price of one item (nil when there is none).
 local function ItemPrices(id)
+    local sell, quality = SellInfo(id)
+    sell = sell and sell > 0 and sell or nil
+    -- Grey listings sit unsold at inflated prices; the vendor is the only real buyer.
+    if quality == 0 then return nil, sell end
     local p = LiveAHPrices_GetPrice and LiveAHPrices_GetPrice(id)
     local ah = p and p.qty > 0 and p.market > 0 and p.market or nil
-    local sell = SellPrice(id)
-    return ah, sell and sell > 0 and sell or nil
+    return ah, sell
 end
 
 local function Totals()
@@ -401,7 +411,7 @@ local function BuildUI()
     f.note:SetJustifyH("LEFT")
     f.note:SetWordWrap(true)
     f.note:SetWidth(WIDTH - 20)
-    f.note:SetText("White values count toward the total: AH market, or vendor when none are listed. "
+    f.note:SetText("White values count toward the total: AH market, or vendor for greys or when none are listed. "
         .. "|cff40ff40Green|r vendor: worth as much as the AH after its 5% cut. "
         .. "Hover an item for its prices; shift-click to link it.")
 

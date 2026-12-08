@@ -43,7 +43,7 @@ Click **+** to see how it gets there: coin looted, the value of looted items (th
 What it counts:
 
 - **Coin**: money you gain away from a vendor, mailbox, AH or trade window: looted coin, quest rewards, your share of group loot.
-- **Looted items** ("You receive loot: ..."), valued at the AH *market* price, or the vendor price when none are listed. Values follow the latest price data, so they update when a new snapshot lands. Items with neither price count as zero.
+- **Looted items** ("You receive loot: ..."), valued at the AH *market* price, or the vendor price when none are listed. Grey (junk) items always use the vendor price, since their AH listings rarely sell. Values follow the latest price data, so they update when a new snapshot lands. Items with neither price count as zero.
 
 What it shows but doesn't count: vendor sales and repairs (what you sell was already counted when you looted it), mail/AH/trade money (moving gold isn't farming it), and other spending like flights or training.
 
