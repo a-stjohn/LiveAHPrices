@@ -46,6 +46,7 @@ local function NewSession()
         coin = 0, spent = 0, vendorIn = 0, vendorOut = 0, transferIn = 0, transferOut = 0,
         items = {},            -- [itemID] = count looted
         links = {},            -- [itemID] = item link from the loot message (for names, colors, chat links)
+        excluded = {},         -- [itemID] = true: toggled off, left out of the total (e.g. a rare drop)
     }
 end
 
@@ -219,14 +220,28 @@ local function ItemPrices(id)
     return ah, sell
 end
 
+local function IsExcluded(id)
+    return session.excluded ~= nil and session.excluded[id] == true
+end
+
+local function ToggleExcluded(id)
+    session.excluded = session.excluded or {}     -- sessions saved before this existed
+    session.excluded[id] = (not session.excluded[id]) or nil
+end
+
 local function Totals()
-    local list, itemValue, itemCount = {}, 0, 0
+    local list, itemValue, itemCount, excludedCount = {}, 0, 0, 0
     for id, n in pairs(session.items) do
         local ah, vendor = ItemPrices(id)
         local each = ah or vendor or 0
+        local off = IsExcluded(id)
         list[#list + 1] = { id = id, n = n, ah = ah, vendor = vendor, each = each, total = each * n,
-                            src = ah and "AH" or vendor and "vendor" or nil }
-        itemValue, itemCount = itemValue + each * n, itemCount + n
+                            src = ah and "AH" or vendor and "vendor" or nil, excluded = off }
+        if off then
+            excludedCount = excludedCount + 1
+        else
+            itemValue, itemCount = itemValue + each * n, itemCount + n
+        end
     end
     table.sort(list, function(a, b)
         if a.total ~= b.total then return a.total > b.total end
@@ -237,6 +252,7 @@ local function Totals()
     return {
         elapsed = elapsed, coin = session.coin, itemValue = itemValue, itemCount = itemCount,
         items = list, total = total, rate = elapsed > 0 and total * 3600 / elapsed or 0,
+        excludedCount = excludedCount,
     }
 end
 
@@ -308,8 +324,19 @@ local function OnRowEnter(row)
     GameTooltip:Show()
 end
 
+local function IsModified()
+    if IsModifiedClick then return IsModifiedClick() end
+    return IsShiftKeyDown ~= nil and IsShiftKeyDown()
+end
+
 local function OnRowClick(row)
-    if row.link and HandleModifiedItemClick then HandleModifiedItemClick(row.link) end  -- shift: link in chat
+    if not row.itemID then return end
+    if IsModified() then
+        if row.link and HandleModifiedItemClick then HandleModifiedItemClick(row.link) end  -- shift: link in chat
+    else
+        ToggleExcluded(row.itemID)
+        Refresh()
+    end
 end
 
 local function Row(i)
@@ -411,9 +438,7 @@ local function BuildUI()
     f.note:SetJustifyH("LEFT")
     f.note:SetWordWrap(true)
     f.note:SetWidth(WIDTH - 20)
-    f.note:SetText("White values count toward the total: AH market, or vendor for greys or when none are listed. "
-        .. "|cff40ff40Green|r vendor: worth as much as the AH after its 5% cut. "
-        .. "Hover an item for its prices; shift-click to link it.")
+    f.note:SetText("Click an item to leave it out of the total (e.g. a rare drop); shift-click to link it.")
 
     f.pause = MakeButton(f, "Pause", 80)
     f.pause:SetScript("OnClick", function()
@@ -445,8 +470,9 @@ Refresh = function()
     local cfg = UIConfig()
 
     ui.rate:SetText(Money(Round(t.rate)) .. " |cffbbbbbbper hour|r")
-    ui.sub:SetText(format("%s%s played · %s total",
-        session.paused and "|cffff8040Paused|r · " or "", Duration(t.elapsed), Money(Round(t.total))))
+    ui.sub:SetText(format("%s%s played · %s total%s",
+        session.paused and "|cffff8040Paused|r · " or "", Duration(t.elapsed), Money(Round(t.total)),
+        t.excludedCount > 0 and format(" · |cffff8040%d item%s excluded|r", t.excludedCount, t.excludedCount > 1 and "s" or "") or ""))
     ui.toggle:SetText(cfg.expanded and "-" or "+")
 
     local specs = {}
@@ -458,28 +484,36 @@ Refresh = function()
                 tip = "Totals for each item at the AH market price and at the vendor price. White is what's counted; "
                     .. "a green vendor price pays at least as much as the AH would after its 5% cut." }
         end
-        for i = 1, min(#t.items, MAX_ITEMS) do
-            local it = t.items[i]
-            local link = session.links[it.id] or ("item " .. it.id)
-            local vendorWins = it.ah and it.vendor and it.vendor >= it.ah * (1 - AH_CUT)
-            specs[#specs + 1] = {
-                indent = true, icon = Icon(it.id), itemID = it.id, link = session.links[it.id],
-                left = link .. (it.n > 1 and (" x" .. Count(it.n)) or ""),
-                mid = it.ah and Money(it.ah * it.n) or DASH,
-                right = not it.vendor and DASH
-                    or vendorWins and ("|cff40ff40" .. Money(it.vendor * it.n) .. "|r")
-                    or it.ah and (DIM .. Money(it.vendor * it.n) .. "|r")
-                    or Money(it.vendor * it.n),
-            }
-        end
-        if #t.items > MAX_ITEMS then
-            local ah, vendor, n = 0, 0, 0
-            for i = MAX_ITEMS + 1, #t.items do
-                local it = t.items[i]
-                ah, vendor, n = ah + (it.ah or 0) * it.n, vendor + (it.vendor or 0) * it.n, n + 1
+        -- Excluded items always get a row, even past MAX_ITEMS, so they can be toggled back on.
+        local more = { ah = 0, vendor = 0, n = 0 }
+        for i, it in ipairs(t.items) do
+            if i > MAX_ITEMS and not it.excluded then
+                more.ah, more.vendor, more.n = more.ah + (it.ah or 0) * it.n, more.vendor + (it.vendor or 0) * it.n, more.n + 1
+            else
+                local link = session.links[it.id] or ("item " .. it.id)
+                local count = it.n > 1 and (" x" .. Count(it.n)) or ""
+                local spec = { indent = true, icon = Icon(it.id), itemID = it.id, link = session.links[it.id],
+                               dim = it.excluded }
+                if it.excluded then
+                    local name = match(link, "%[(.-)%]") or link
+                    spec.left = DIM .. "[" .. name .. "]" .. count .. " (off)|r"
+                    spec.mid = it.ah and (DIM .. Money(it.ah * it.n) .. "|r") or DASH
+                    spec.right = it.vendor and (DIM .. Money(it.vendor * it.n) .. "|r") or DASH
+                else
+                    local vendorWins = it.ah and it.vendor and it.vendor >= it.ah * (1 - AH_CUT)
+                    spec.left = link .. count
+                    spec.mid = it.ah and Money(it.ah * it.n) or DASH
+                    spec.right = not it.vendor and DASH
+                        or vendorWins and ("|cff40ff40" .. Money(it.vendor * it.n) .. "|r")
+                        or it.ah and (DIM .. Money(it.vendor * it.n) .. "|r")
+                        or Money(it.vendor * it.n)
+                end
+                specs[#specs + 1] = spec
             end
-            specs[#specs + 1] = { indent = true, left = format("|cff999999+ %d more|r", n),
-                mid = Money(Round(ah)), right = Money(Round(vendor)) }
+        end
+        if more.n > 0 then
+            specs[#specs + 1] = { indent = true, left = format("|cff999999+ %d more|r", more.n),
+                mid = Money(Round(more.ah)), right = Money(Round(more.vendor)) }
         end
         local vendor = InOut(session.vendorIn, session.vendorOut)
         local transfer = InOut(session.transferIn, session.transferOut)
@@ -509,6 +543,7 @@ Refresh = function()
         row:SetPoint("TOPLEFT", 10, -y)
         local x = s.icon and 26 or (s.indent and 8 or 0)
         row.icon:SetTexture(s.icon)
+        row.icon:SetDesaturated(s.dim == true)
         if s.icon then row.icon:Show() else row.icon:Hide() end
         row.left:ClearAllPoints()
         row.left:SetPoint("LEFT", x, 0)
@@ -529,7 +564,8 @@ Refresh = function()
         ui.note:ClearAllPoints()
         ui.note:SetPoint("TOPLEFT", 10, -y)
         ui.note:Show()
-        y = y + 28
+        local h = ui.note:GetStringHeight()
+        y = y + ((type(h) == "number" and h > 0) and floor(h + 0.5) + 4 or 40)
         local armed = resetArmedAt ~= nil and Clock() - resetArmedAt <= 3
         if not armed then resetArmedAt = nil end
         ui.pause:SetText(session.paused and "Resume" or "Pause")

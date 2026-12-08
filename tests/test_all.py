@@ -634,8 +634,24 @@ def test_gph():
     r = f.rows[4]
     r.scripts.OnEnter(r)
     assert g.GameTooltip.itemID == 2447
+    g.shift = True
     r.scripts.OnClick(r)
-    assert "Hitem:2447" in g.clicked
+    g.shift = False
+    assert "Hitem:2447" in g.clicked and not G.Totals().excludedCount
+
+    # a plain click toggles an item off: it stays listed, greyed, but leaves the total
+    r.scripts.OnClick(r)
+    t = G.Totals()
+    assert s.excluded[2447] and t.excludedCount == 1 and t.itemValue == 2 * 100 + 3 * 13 and t.itemCount == 6
+    assert t.total == 5239 and t.rate == 10478, (t.total, t.rate)
+    assert "1 item excluded" in f.sub.text and "0g52s39c total" in f.sub.text, f.sub.text
+    assert f.rows[4].left.text == "|cff999999[Peacebloom] x5 (off)|r" and f.rows[4].itemID == 2447, f.rows[4].left.text
+    assert f.rows[4].mid.text == "|cff9999990g30s00c|r"
+    g.loot(2447, "Peacebloom")                    # more of it stays off
+    assert G.Totals().total == 5239
+    r.scripts.OnClick(r)
+    assert s.excluded[2447] is None and G.Totals().total == 8239 + 600 and "excluded" not in f.sub.text
+    s["items"][2447] = 5
 
     # more than 8 kinds of item: the rest are summed in one row
     for i in range(10):
@@ -643,6 +659,12 @@ def test_gph():
     G.Refresh()
     rows = [r.left.text for r in f.rows.values() if r.shown]
     assert any("+ 6 more" in x for x in rows), rows
+    # an excluded item past the first 8 still gets its own row, so it can be turned back on
+    s.excluded[20009] = True
+    G.Refresh()
+    rows = [r.left.text for r in f.rows.values() if r.shown]
+    assert any("+ 5 more" in x for x in rows) and any("[Junk 9] (off)" in x for x in rows), rows
+    s.excluded[20009] = None
 
     # pause: no time, loot or coin counted
     f.pause.scripts.OnClick(f.pause)

@@ -38,7 +38,7 @@ Gold / hour                    [+][x]
 1h 12m played · 54g 24s total
 ```
 
-Click **+** to see how it gets there: coin looted, the value of looted items (the most valuable 8 listed with counts, the rest summed), and money it deliberately leaves out. Each item shows its **AH** and **Vendor** value side by side. The white one is what's counted. A **green** vendor value means vendoring pays at least as much as the AH would after its 5% cut, so it isn't worth listing. Hover an item for its price tooltip; shift-click to link it in chat. **Pause**, **Reset** (click twice to confirm) and the details are also available as `/gph pause`, `/gph reset` and `/gph details`.
+Click **+** to see how it gets there: coin looted, the value of looted items (the most valuable 8 listed with counts, the rest summed), and money it deliberately leaves out. Each item shows its **AH** and **Vendor** value side by side. The white one is what's counted. A **green** vendor value means vendoring pays at least as much as the AH would after its 5% cut, so it isn't worth listing. Hover an item for its price tooltip; shift-click to link it in chat. Click an item to toggle it off (and click again to turn it back on): it stays listed, greyed out, but leaves the total and the rate, so one lucky rare drop doesn't skew your gold per hour. More of that item looted later stays off too, and the tracker notes how many items are excluded. **Pause**, **Reset** (click twice to confirm) and the details are also available as `/gph pause`, `/gph reset` and `/gph details`.
 
 What it counts:
 
