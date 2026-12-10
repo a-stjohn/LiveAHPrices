@@ -470,6 +470,8 @@ local function BuildUI()
     f:SetScript("OnDragStop", f.StopMovingOrSizing)
     f:Hide()
     if UISpecialFrames then table.insert(UISpecialFrames, "LiveAHPricesSearchFrame") end  -- Esc closes
+    -- The template's X calls HideUIPanel, which goes through a secure delegate and is blocked in combat
+    if f.CloseButton then f.CloseButton:SetScript("OnClick", function() f:Hide() end) end
 
     local title = f.TitleText or MakeText(f, "GameFontNormal", "CENTER")
     if not f.TitleText then title:SetPoint("TOP", 0, -14) end
