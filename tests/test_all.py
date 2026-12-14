@@ -101,6 +101,7 @@ function Widget:GetOwner() return self.owner end
 function Widget:SetItemByID(id) self.itemID = id end
 function CreateFrame(kind, name, parent, template)
   local w = newWidget(kind); w.template = template
+  if template == "BasicFrameTemplateWithInset" then w.CloseButton = newWidget("Button") end
   if name then _G[name] = w end
   return w
 end
@@ -467,6 +468,8 @@ def test_search():
     assert not f.shown, "/ahs with no text toggles the window"
     slash("")
     assert f.shown and f.rows[1].itemID == 2447, "reopening keeps the last search"
+    f.CloseButton.scripts.OnClick(f.CloseButton)
+    assert not f.shown, "the X hides the window directly (HideUIPanel is blocked in combat)"
     print("lua: search OK")
 
 
