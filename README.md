@@ -4,11 +4,12 @@ Adds auction house prices to item tooltips:
 
 <img width="243" height="132" alt="image" src="https://github.com/user-attachments/assets/5b7af486-07a0-41f8-8640-8f46bef53049" />
 
-Prices come from two sources, and the tooltip uses whichever is newer:
+Prices come from three sources, and for each item the tooltip uses whichever is newest:
 
 | Source | When it updates | Needs |
 |---|---|---|
 | **live** | Whenever you search the AH in game. Results are saved automatically, with no extra buttons | Nothing |
+| **scan** | When you click **Scan AH** at the auction house (or type `/ahprices scan` there). Reads every auction on the house at once | Nothing |
 | **API** | Blizzard publishes a new snapshot about once an hour. `companion/ah_sync.py` downloads it to `Data/PriceData.lua`, and the game loads it at login or `/reload` | [uv](https://docs.astral.sh/uv/) (no Blizzard account setup) |
 
 When you hover a stack (bags, bank, guild bank, mail, loot, trade), the prices are for the **whole stack**. Hold **Shift** to see the price of one item:
@@ -17,9 +18,18 @@ When you hover a stack (bags, bank, guild bank, mail, loot, trade), the prices a
 
 *min* is the cheapest buyout per unit. *market* is the average unit price of the cheapest 15% of listed units, which a single cheap troll listing can't skew much.
 
+## Full AH scan, no companion app
+
+Open the auction house and click **Scan AH** in its title bar, next to the close button. The addon asks the server for every auction on the house in one go, then reads it over a few frames (the button shows the progress) and saves a price for every item with a buyout. This gives you the same kind of data as the companion app, but only as fresh as your last visit to the AH.
+
+- The server allows one full scan about every 15 minutes, and full scans by other addons count too. The button counts down until the next one. If the server ignores a request, the addon says so after 90 seconds.
+- Keep the AH open while the button says *Waiting...*: closing it before the data arrives cancels the scan.
+- Scans and the API snapshot mix freely: for each item, whichever is newer wins. An item missing from a scan keeps its older price instead of showing as *none listed*.
+- Scanned prices, like searched ones, are kept for 14 days. `/ahprices` shows when you last scanned.
+
 ## Search prices from anywhere: `/ahs`
 
-Type `/ahs` to open a search window, or `/ahs silk` to search right away. It searches every item in the latest price data (the API snapshot plus anything you've searched at the AH), so you can look something up while you're out in the world.
+Type `/ahs` to open a search window, or `/ahs silk` to search right away. It searches every item in the latest price data (the API snapshot plus anything you've scanned or searched at the AH), so you can look something up while you're out in the world.
 
 - Matches anywhere in the name, in any word order and case: `cloth wool` finds *Wool Cloth*.
 - Results are ranked: exact name, then names that start with what you typed, then whole-word matches, then everything else, A to Z within each group.
@@ -126,7 +136,7 @@ Before you share the data, check the Blizzard Developer API Terms of Use (linked
 
 ```bash
 uv run tests/test_all.py   # fake API payloads -> ah_sync -> PriceData -> addon under a stubbed WoW API (Lua 5.1)
-                           # also tests /ahs search (benchmarked on ~7.5k items), /gph gold per hour, and the
+                           # also tests /ahs search (benchmarked on ~7.5k items), /gph gold per hour, the AH scan, and the
                            # publish -> manifest -> download path, all offline (no network, no credentials)
 ```
 
@@ -138,5 +148,5 @@ uv run tests/test_all.py   # fake API payloads -> ah_sync -> PriceData -> addon 
 
 ## For other addons
 
-`LiveAHPrices_GetPrice(itemID)` returns `{ min, market, qty, at, source }` or `nil`.
+`LiveAHPrices_GetPrice(itemID)` returns `{ min, market, qty, at, source }` or `nil`. `source` is `"live"`, `"scan"` or `"API"`.
 `LiveAHPrices_Search(text, limit)` returns `{ itemID, ... }, totalMatches`, best match first.

@@ -1,7 +1,8 @@
 -- Live AH Prices (WoW: Forever)
--- Adds auction house prices to item tooltips. Two price sources, newest wins:
+-- Adds auction house prices to item tooltips. Three price sources, newest wins per item:
 --   1. "live": results of any Auction House search you run in game (saved automatically)
---   2. "API":  the Battle.net snapshot written to Data/PriceData.lua by companion/ah_sync.py
+--   2. "scan": a full AH scan from the Scan button (Scan.lua)
+--   3. "API":  the Battle.net snapshot written to Data/PriceData.lua by companion/ah_sync.py
 
 local ADDON_NAME, ns = ...
 ns = ns or {}                  -- shared with Search.lua
@@ -11,6 +12,7 @@ local DB_SCHEMA = 3            -- 2: item (non-commodity) live prices fixed; old
                                -- 3: "none listed" rows from unfinished/wrong-kind searches are discarded
 
 local db                       -- SavedVariables: LiveAHPricesDB
+                               -- db.live[itemID] = { min, market, qty, at [, "scan"] }
 local apiItems = {}            -- [itemID] = { min, market, qty }
 local apiHouse                 -- { id, name, snapshotAt }
 
@@ -68,8 +70,8 @@ local function Summarize(rows, totalQty)
     return rows[1][1], spent / took
 end
 
--- Shared with Search.lua
-ns.Money, ns.Count, ns.Ago = Money, Count, Ago
+-- Shared with Search.lua, Scan.lua
+ns.Money, ns.Count, ns.Ago, ns.Summarize = Money, Count, Ago, Summarize
 ns.apiItems = apiItems         -- same table for the whole session (LoadApiData wipes and refills it)
 function ns.GetDB() return db end
 function ns.GetApiHouse() return apiHouse end
@@ -104,6 +106,25 @@ local function SaveLive(itemID, rows, totalQty)
         db.live[itemID] = { math.floor(mn + 0.5), math.floor(market + 0.5), totalQty, time() }
     end
     if ns.OnLiveSaved then ns.OnLiveSaved(itemID) end  -- lets the search index pick up new items
+end
+
+-- prices = { [itemID] = { rows, totalQty } } from a full scan, all stamped with the scan time.
+-- Items the scan didn't see keep their older price rather than becoming "none listed": bid-only
+-- auctions and items the server left out would otherwise wipe good data.
+function ns.SaveScan(prices, at)
+    if not db then return 0 end
+    local n = 0
+    for itemID, p in pairs(prices) do
+        local old = db.live[itemID]
+        if not old or old[4] <= at then          -- an AH search made while the scan was read is newer
+            local mn, market = Summarize(p[1], p[2])
+            db.live[itemID] = { math.floor(mn + 0.5), math.floor(market + 0.5), p[2], at, "scan" }
+            n = n + 1
+            if ns.OnLiveSaved then ns.OnLiveSaved(itemID) end
+        end
+    end
+    db.scanAt = at
+    return n
 end
 
 -- An empty result only means "none listed" once the client says the search has finished loading:
@@ -167,7 +188,7 @@ function LiveAHPrices_GetPrice(itemID)
     end
     local live = db and db.live[itemID]
     if live and (not best or live[4] >= best.at) then
-        best = { min = live[1], market = live[2], qty = live[3], at = live[4], source = "live" }
+        best = { min = live[1], market = live[2], qty = live[3], at = live[4], source = live[5] or "live" }
     end
     return best
 end
@@ -296,8 +317,12 @@ end)
 -------------------------------------------------------------------------------- /ahprices status
 
 SLASH_LIVEAHPRICES1 = "/ahprices"
-SlashCmdList.LIVEAHPRICES = function()
+SlashCmdList.LIVEAHPRICES = function(msg)
     local P = function(...) print("|cff33ff99Live AH Prices|r:", ...) end
+    if (msg or ""):lower():match("^%s*scan%s*$") then
+        if ns.Scan then ns.Scan.Start() end
+        return
+    end
     local build, _, _, toc = GetBuildInfo()
     P("client", build, "interface", toc)
     local data = LiveAHPrices_Data
@@ -309,9 +334,12 @@ SlashCmdList.LIVEAHPRICES = function()
         P("data file generated", Ago(data.generatedAt or 0), "| house", tostring(apiHouse and apiHouse.id),
           tostring(apiHouse and apiHouse.name), "|", n, "items parsed")
     end
-    local live = 0
-    for _ in pairs(db and db.live or {}) do live = live + 1 end
-    P("live AH results saved:", live)
+    local live, scanned = 0, 0
+    for _, row in pairs(db and db.live or {}) do
+        if row[5] == "scan" then scanned = scanned + 1 else live = live + 1 end
+    end
+    P("live AH results saved:", live, "| from last scan:", scanned,
+      db and db.scanAt and ("(scanned " .. Ago(db.scanAt) .. ")") or "(no scan yet)")
     P("tooltip hook calls:", diag.hookCalls, "| secret ids:", diag.secretSkips, "| no id:", diag.noId,
       "| last item:", tostring(diag.lastId))
     if diag.lastError then P("last tooltip error:", diag.lastError) end
@@ -354,7 +382,7 @@ frame:SetScript("OnEvent", function(_, event, arg1)
         if apiHouse then
             print(string.format("|cff33ff99Live AH Prices|r: %s snapshot from %s. Type /ahs to search it.", apiHouse.name or "API", Ago(apiHouse.snapshotAt)))
         else
-            print("|cff33ff99Live AH Prices|r: no API snapshot yet. Prices will appear after you search the AH, or after running ah_sync.py.")
+            print("|cff33ff99Live AH Prices|r: no API snapshot yet. Prices will appear after you search the AH, click Scan at the AH, or run ah_sync.py.")
         end
     elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
         OnCommodityResults(arg1)

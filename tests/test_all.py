@@ -1138,6 +1138,92 @@ def test_shared_data():
         test_download(Path(t) / "d", h)
 
 
+SCAN_STUBS = r"""
+clock = 1795784400 + 180
+function time() return clock end
+AuctionHouseFrame = newWidget("Frame")
+AuctionHouseFrame.CloseButton = newWidget("Button")
+function AuctionHouseFrame:GetFrameLevel() return 1 end
+replicateCalls = 0
+-- 0-based like the real list: commodity 2447 in two stacks, item 4306, a bid-only 9999, and 5000 (not in the API)
+replicate = {
+  [0] = { 10, 4000, 2447 }, { 90, 90 * 420, 2447 }, { 5, 1000, 4306 }, { 1, 0, 9999 }, { 1, 25000, 5000 },
+}
+C_AuctionHouse.ReplicateItems = function() replicateCalls = replicateCalls + 1 end
+C_AuctionHouse.GetNumReplicateItems = function() return 5 end
+C_AuctionHouse.GetReplicateItemInfo = function(i)
+  local r = replicate[i]
+  return "name", 0, r[1], 1, true, 1, 0, 0, 0, r[2], 0, false, nil, "x", "x", 0, r[3], false
+end
+"""
+
+
+def test_scan():
+    lua, g, ns = load_search_runtime({2447: "Peacebloom", 4306: "Silk Cloth"},
+                                     files=("LiveAHPrices.lua", "Search.lua", "Scan.lua"),
+                                     blob="2447:500:600:40:3;4306:200:200:9:2", extra=SCAN_STUBS)
+    fire, hover, Scan = g.fire, g.hover, ns.Scan
+    fire("ADDON_LOADED", "LiveAHPrices")
+    fire("PLAYER_LOGIN")
+    assert "API" in hover(2447), hover(2447)
+
+    Scan.Start()
+    assert g.replicateCalls == 0 and "open the Auction House first" in g.printed[len(g.printed)]
+    fire("AUCTION_HOUSE_SHOW")
+    btn = Scan.button
+    assert btn and btn.text == "Scan AH", btn and btn.text
+    btn.scripts.OnClick(btn)
+    assert g.replicateCalls == 1 and Scan.State() == "waiting" and btn.text == "Waiting..."
+    fire("REPLICATE_ITEM_LIST_UPDATE")
+    assert Scan.State() == "reading"
+    g.tick()
+    assert Scan.State() == "idle", Scan.State()
+    assert "4 auctions with a buyout, 3 items priced" in g.printed[len(g.printed)], g.printed[len(g.printed)]
+
+    # 2447: 100 units, 15 -> 10@400 + 5@420 = 6100/15 = 407
+    t = hover(2447)
+    assert "AH min | 0g04s00c" in t and "AH market | 0g04s07c" in t and "100 listed" in t and "scan just now" in t, t
+    assert "0g02s00c" in hover(4306) and "scan" in hover(4306)   # 1000 for a stack of 5
+    assert "scan" in hover(5000) and hover(9999) == ""           # bid-only isn't priced
+    db = g.LiveAHPricesDB
+    assert db.scanAt == g.clock and db.live[2447][5] == "scan"
+
+    # a second click inside the 15 minute server throttle doesn't call the server
+    btn.scripts.OnClick(btn)
+    assert g.replicateCalls == 1 and "Next scan in 15:00" in g.printed[len(g.printed)]
+    btn.scripts.OnUpdate(btn, 1)
+    assert btn.text == "Scan (15:00)", btn.text
+
+    # an AH search after the scan is newer, so it wins for that item
+    lua.execute("clock = clock + 60")
+    fire("COMMODITY_SEARCH_RESULTS_UPDATED", 2447)
+    assert "live just now" in hover(2447) and "scan" in hover(4306)
+
+    # a newer API snapshot wins over the scan; an item it lacks keeps the scan price
+    lua.execute("clock = clock + 3600; LiveAHPrices_Data.houses[110].snapshotAt = clock - 10;"
+                "LiveAHPrices_Data.houses[110].items = '4306:300:300:4:1'")
+    fire("ADDON_LOADED", "LiveAHPrices")
+    assert "API" in hover(4306) and "0g03s00c" in hover(4306), hover(4306)
+    assert "scan" in hover(5000), hover(5000)
+
+    # the server ignores a throttled request: report it after the timeout
+    btn.scripts.OnClick(btn)
+    assert g.replicateCalls == 2 and Scan.State() == "waiting"
+    g.timers[len(g.timers)]()
+    assert Scan.State() == "idle" and "didn't send the scan" in g.printed[len(g.printed)]
+    fire("REPLICATE_ITEM_LIST_UPDATE")                     # a late reply is ignored
+    assert Scan.State() == "idle"
+
+    # closing the AH while waiting cancels; Start refuses with it closed
+    btn.scripts.OnClick(btn)
+    fire("AUCTION_HOUSE_CLOSED")
+    assert Scan.State() == "idle" and "cancelled" in g.printed[len(g.printed)]
+    g.SlashCmdList.LIVEAHPRICES(" scan ")
+    assert g.replicateCalls == 3 and "open the Auction House first" in g.printed[len(g.printed)]
+    g.SlashCmdList.LIVEAHPRICES("")
+    assert any("from last scan: 2" in str(line) for line in g.printed.values()), "status counts scan rows"
+    print("lua: AH scan OK")
+
 if __name__ == "__main__":
     test_lua(test_python())
     test_empty_live_results()
@@ -1145,4 +1231,5 @@ if __name__ == "__main__":
     test_search()
     bench_search()
     test_gph()
+    test_scan()
     print("ALL TESTS PASSED")

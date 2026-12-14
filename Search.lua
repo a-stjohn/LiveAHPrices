@@ -368,7 +368,11 @@ local function UpdateStatus()
         parts[#parts + 1] = string.format("indexing names %s / %s", ns.Count(named), ns.Count(named + todo))
     end
     local house = ns.GetApiHouse and ns.GetApiHouse()
-    if house then
+    local db = ns.GetDB and ns.GetDB()
+    local scanAt = db and db.scanAt
+    if scanAt and (not house or scanAt > house.snapshotAt) then
+        parts[#parts + 1] = string.format("AH scan, %s", ns.Ago(scanAt))
+    elseif house then
         parts[#parts + 1] = string.format("%s, %s", house.name or "API", ns.Ago(house.snapshotAt))
     end
     ui.status:SetText(table.concat(parts, "  ·  "))

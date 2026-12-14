@@ -8,4 +8,5 @@
 Data\PriceData.lua
 LiveAHPrices.lua
 Search.lua
+Scan.lua
 Gph.lua
