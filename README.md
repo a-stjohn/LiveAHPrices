@@ -18,14 +18,29 @@ When you hover a stack (bags, bank, guild bank, mail, loot, trade), the prices a
 
 *min* is the cheapest buyout per unit. *market* is the average unit price of the cheapest 15% of listed units, which a single cheap troll listing can't skew much.
 
+## Commands
+
+Type `/ahprices` (or `/ahs help`, `/gph help`) in game to list these:
+
+| Command | What it does |
+|---|---|
+| `/ahprices` | List every command |
+| `/ahprices status` | Where prices come from, plus troubleshooting info |
+| `/ahprices scan` | Scan the whole AH, same as its **Scan AH** button (the AH must be open) |
+| `/ahs [name or id]` | Search prices from anywhere. `/ahs` alone opens or closes the window |
+| `/gph` | Show or hide the gold-per-hour tracker |
+| `/gph reset` | Start a new gold-per-hour session |
+| `/gph pause` | Pause or resume the gold-per-hour timer |
+| `/gph details` | Show or hide the gold-per-hour breakdown |
+
 ## Full AH scan, no companion app
 
-Open the auction house and click **Scan AH** in its title bar, next to the close button. The addon asks the server for every auction on the house in one go, then reads it over a few frames (the button shows the progress) and saves a price for every item with a buyout. This gives you the same kind of data as the companion app, but only as fresh as your last visit to the AH.
+No companion app? Open the auction house and click **Scan AH**, below the window's bottom-right corner, in line with the Buy/Sell/Auctions tabs. The addon asks the server for every auction on the house in one go, then reads it over a few frames (the button shows the progress) and saves a price for every item with a buyout. This gives you the same kind of data as the companion app, but only as fresh as your last visit to the AH. If you also run the companion app, you don't need to scan: for each item, whichever is newer wins.
 
 - The server allows one full scan about every 15 minutes, and full scans by other addons count too. The button counts down until the next one. If the server ignores a request, the addon says so after 90 seconds.
 - Keep the AH open while the button says *Waiting...*: closing it before the data arrives cancels the scan.
-- Scans and the API snapshot mix freely: for each item, whichever is newer wins. An item missing from a scan keeps its older price instead of showing as *none listed*.
-- Scanned prices, like searched ones, are kept for 14 days. `/ahprices` shows when you last scanned.
+- An item missing from a scan keeps its older price instead of showing as *none listed*.
+- Scanned prices, like searched ones, are kept for 14 days. `/ahprices status` shows when you last scanned.
 
 ## Search prices from anywhere: `/ahs`
 

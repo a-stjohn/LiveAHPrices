@@ -586,6 +586,7 @@ SLASH_LIVEAHPRICESSEARCH2 = "/ahsearch"
 SlashCmdList.LIVEAHPRICESSEARCH = function(msg)
     msg = gsub(msg or "", "^%s+", "")
     msg = gsub(msg, "%s+$", "")
+    if lower(msg) == "help" then ns.PrintHelp() return end
     -- Shift-clicked item link: "/ahs [Silk Cloth]" -> search that exact item
     local linkId = tonumber(msg:match("|Hitem:(%d+)") or "")
     if linkId then

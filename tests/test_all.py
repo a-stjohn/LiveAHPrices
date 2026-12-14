@@ -253,10 +253,19 @@ def test_lua(price_lua: str):
     lua2.globals().fire("ADDON_LOADED", "LiveAHPrices")
     lua2.globals().fire("PLAYER_LOGIN")
     print("no-data login msg:", lua2.globals().printed[1])
-    lua.globals().SlashCmdList.LIVEAHPRICES("")
+    lua.globals().SlashCmdList.LIVEAHPRICES("status")
     out = "\n".join(str(v) for _, v in sorted(lua.globals().printed.items()) if "Live AH" in str(v))
-    print("--- /ahprices\n" + out)
+    print("--- /ahprices status\n" + out)
     assert "items parsed" in out and "Peacebloom (2447):" in out
+    # bare /ahprices, "help" and unknown subcommands all list every command
+    pr = lua.globals().printed
+    for arg in ("", " HELP ", "bogus"):
+        n = len(pr)
+        lua.globals().SlashCmdList.LIVEAHPRICES(arg)
+        out = "\n".join(str(pr[i]) for i in range(n + 1, len(pr) + 1))
+        for cmd in ("/ahprices status", "/ahprices scan", "/ahs", "/gph reset", "/gph details"):
+            assert cmd in out, (arg, out)
+        assert ("unknown command" in out) == (arg == "bogus"), out
     # Forever's client: neither coin formatter exists -> built-in fallback must work
     lua3 = lupa_mod.LuaRuntime()
     lua3.execute(STUBS + "\nGetCoinTextureString = nil; C_CurrencyInfo = nil; BreakUpLargeNumbers = nil")
@@ -470,6 +479,8 @@ def test_search():
     assert f.shown and f.rows[1].itemID == 2447, "reopening keeps the last search"
     f.CloseButton.scripts.OnClick(f.CloseButton)
     assert not f.shown, "the X hides the window directly (HideUIPanel is blocked in combat)"
+    slash("help")
+    assert not f.shown and "/gph details" in str(g.printed[len(g.printed)]), "/ahs help prints help, not a search"
     print("lua: search OK")
 
 
@@ -806,7 +817,11 @@ def test_gph():
     slash("hide")
     assert not f.shown and not g.LiveAHPricesDB.gphUI.shown
     slash("bogus")
-    assert "/gph reset" in str(g.printed[len(g.printed)])
+    assert "/gph details" in str(g.printed[len(g.printed)])
+    assert any('unknown command "/gph bogus"' in str(v) for v in g.printed.values())
+    n = len(g.printed)
+    slash("help")
+    assert "/ahprices status" in "".join(str(g.printed[i]) for i in range(n + 1, len(g.printed) + 1))
     print("lua: gold per hour OK")
 
 
@@ -1220,8 +1235,24 @@ def test_scan():
     assert Scan.State() == "idle" and "cancelled" in g.printed[len(g.printed)]
     g.SlashCmdList.LIVEAHPRICES(" scan ")
     assert g.replicateCalls == 3 and "open the Auction House first" in g.printed[len(g.printed)]
-    g.SlashCmdList.LIVEAHPRICES("")
+    g.SlashCmdList.LIVEAHPRICES("status")
     assert any("from last scan: 2" in str(line) for line in g.printed.values()), "status counts scan rows"
+
+    # the AH frame shows up only after AUCTION_HOUSE_SHOW, on a client without the scan API
+    lua, g, ns = load_search_runtime({2447: "Peacebloom"}, files=("LiveAHPrices.lua", "Scan.lua"),
+                                     extra=SCAN_STUBS + "ahf = AuctionHouseFrame; AuctionHouseFrame = nil;"
+                                                        "C_AuctionHouse.ReplicateItems = nil")
+    g.fire("ADDON_LOADED", "LiveAHPrices")
+    g.fire("AUCTION_HOUSE_SHOW")
+    assert ns.Scan.button is None
+    lua.execute("AuctionHouseFrame = ahf")
+    g.timers[len(g.timers)]()
+    btn = ns.Scan.button
+    assert btn and btn.text == "Scan AH", "the button is made a frame later"
+    btn.scripts.OnClick(btn)
+    assert "no full-scan API" in g.printed[len(g.printed)]
+    g.SlashCmdList.LIVEAHPRICES("status")
+    assert any("scan API MISSING | AH frame loaded | button shown" in str(line) for line in g.printed.values())
     print("lua: AH scan OK")
 
 if __name__ == "__main__":

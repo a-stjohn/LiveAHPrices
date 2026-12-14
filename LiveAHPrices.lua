@@ -314,15 +314,29 @@ TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tool
     end
 end)
 
--------------------------------------------------------------------------------- /ahprices status
+-------------------------------------------------------------------------------- slash commands
 
-SLASH_LIVEAHPRICES1 = "/ahprices"
-SlashCmdList.LIVEAHPRICES = function(msg)
-    local P = function(...) print("|cff33ff99Live AH Prices|r:", ...) end
-    if (msg or ""):lower():match("^%s*scan%s*$") then
-        if ns.Scan then ns.Scan.Start() end
-        return
+-- Every command of the addon, in one place: "help" on any of them prints this list.
+local HELP = {
+    { "/ahprices", "show this help (also /ahs help, /gph help)" },
+    { "/ahprices status", "where prices come from, plus troubleshooting info" },
+    { "/ahprices scan", "scan the whole AH, same as its Scan AH button (AH must be open)" },
+    { "/ahs [name or id]", "search prices from anywhere; /ahs alone opens or closes the window" },
+    { "/gph", "show or hide the gold-per-hour tracker" },
+    { "/gph reset", "start a new gold-per-hour session" },
+    { "/gph pause", "pause or resume the gold-per-hour timer" },
+    { "/gph details", "show or hide the gold-per-hour breakdown" },
+}
+
+function ns.PrintHelp()
+    print("|cff33ff99Live AH Prices|r commands:")
+    for _, h in ipairs(HELP) do
+        print("  |cffffd100" .. h[1] .. "|r - " .. h[2])
     end
+end
+
+local function PrintStatus()
+    local P = function(...) print("|cff33ff99Live AH Prices|r:", ...) end
     local build, _, _, toc = GetBuildInfo()
     P("client", build, "interface", toc)
     local data = LiveAHPrices_Data
@@ -340,11 +354,29 @@ SlashCmdList.LIVEAHPRICES = function(msg)
     end
     P("live AH results saved:", live, "| from last scan:", scanned,
       db and db.scanAt and ("(scanned " .. Ago(db.scanAt) .. ")") or "(no scan yet)")
+    P("scan:", ns.Scan and ns.Scan.Diagnose() or "Scan.lua NOT loaded. Restart WoW fully.")
     P("tooltip hook calls:", diag.hookCalls, "| secret ids:", diag.secretSkips, "| no id:", diag.noId,
       "| last item:", tostring(diag.lastId))
     if diag.lastError then P("last tooltip error:", diag.lastError) end
     local p = LiveAHPrices_GetPrice(2447)
     P("Peacebloom (2447):", p and (Money(p.min) .. " from " .. p.source) or "no price")
+end
+
+SLASH_LIVEAHPRICES1 = "/ahprices"
+SlashCmdList.LIVEAHPRICES = function(msg)
+    msg = string.lower(string.match(msg or "", "^%s*(.-)%s*$"))
+    if msg == "status" then
+        PrintStatus()
+    elseif msg == "scan" then
+        if ns.Scan then
+            ns.Scan.Start()
+        else
+            print("|cff33ff99Live AH Prices|r: Scan.lua isn't loaded. Restart WoW fully (a /reload doesn't load new files).")
+        end
+    else
+        if msg ~= "" and msg ~= "help" then print("|cff33ff99Live AH Prices|r: unknown command \"/ahprices " .. msg .. "\".") end
+        ns.PrintHelp()
+    end
 end
 
 -------------------------------------------------------------------------------- events
@@ -380,9 +412,9 @@ frame:SetScript("OnEvent", function(_, event, arg1)
         LoadApiData()
     elseif event == "PLAYER_LOGIN" then
         if apiHouse then
-            print(string.format("|cff33ff99Live AH Prices|r: %s snapshot from %s. Type /ahs to search it.", apiHouse.name or "API", Ago(apiHouse.snapshotAt)))
+            print(string.format("|cff33ff99Live AH Prices|r: %s snapshot from %s. Type /ahprices for commands.", apiHouse.name or "API", Ago(apiHouse.snapshotAt)))
         else
-            print("|cff33ff99Live AH Prices|r: no API snapshot yet. Prices will appear after you search the AH, click Scan at the AH, or run ah_sync.py.")
+            print("|cff33ff99Live AH Prices|r: no API snapshot yet. Prices will appear after you search the AH, click Scan AH there, or run ah_sync.py. Type /ahprices for commands.")
         end
     elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
         OnCommodityResults(arg1)

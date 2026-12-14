@@ -686,6 +686,7 @@ SLASH_LIVEAHPRICESGPH1 = "/gph"
 SLASH_LIVEAHPRICESGPH2 = "/goldperhour"
 SlashCmdList.LIVEAHPRICESGPH = function(msg)
     msg = string.lower(gsub(msg or "", "^%s*(.-)%s*$", "%1"))
+    if msg == "help" then ns.PrintHelp() return end
     if not session then Say("gold per hour starts once you're logged in.") return end
     ui = ui or BuildUI()
     if msg == "" then
@@ -707,7 +708,8 @@ SlashCmdList.LIVEAHPRICESGPH = function(msg)
         Say(debugDelete and "delete tracing on." or "delete tracing off.")
         return
     else
-        Say("/gph: show/hide the tracker · /gph reset · /gph pause · /gph details")
+        Say("unknown command \"/gph " .. msg .. "\".")
+        ns.PrintHelp()
         return
     end
     Refresh()

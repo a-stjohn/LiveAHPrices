@@ -138,16 +138,15 @@ local function ShowTooltip(self)
     GameTooltip:Show()
 end
 
-local function CreateButton()
-    if button or not AuctionHouseFrame or not Supported() then return end
+local buttonError              -- why the button couldn't be made, for /ahprices
+
+-- Made even without the scan API, so a click can say why scanning doesn't work.
+local function MakeButton()
     button = CreateFrame("Button", nil, AuctionHouseFrame, "UIPanelButtonTemplate")
-    button:SetSize(110, 22)
-    local close = AuctionHouseFrame.CloseButton
-    if close then
-        button:SetPoint("RIGHT", close, "LEFT", -4, 0)
-    else
-        button:SetPoint("TOPRIGHT", AuctionHouseFrame, "TOPRIGHT", -30, -2)
-    end
+    button:SetSize(120, 24)
+    -- Below the window, in line with the Buy/Sell/Auctions tabs: inside the title bar the
+    -- window's border art is drawn over it.
+    button:SetPoint("TOPRIGHT", AuctionHouseFrame, "BOTTOMRIGHT", -4, -2)
     button:SetFrameLevel(AuctionHouseFrame:GetFrameLevel() + 10)
     button:SetScript("OnClick", function() Scan.Start() end)
     button:SetScript("OnEnter", ShowTooltip)
@@ -161,18 +160,40 @@ local function CreateButton()
     Refresh()
 end
 
+local function CreateButton()
+    if button or not AuctionHouseFrame then return end
+    local ok, err = pcall(MakeButton)
+    if not ok then
+        if button then button:Hide() end
+        button, Scan.button, buttonError = nil, nil, tostring(err)
+    end
+end
+
+function Scan.Diagnose()
+    local parts = { "scan API " .. (Supported() and "available" or "MISSING") }
+    parts[#parts + 1] = "AH frame " .. (AuctionHouseFrame and "loaded" or "not loaded yet")
+    parts[#parts + 1] = "button " .. (button and (button:IsShown() and "shown" or "hidden") or "not created")
+    if buttonError then parts[#parts + 1] = "error: " .. buttonError end
+    return table.concat(parts, " | ")
+end
+
 worker = CreateFrame("Frame")
 worker:Hide()
 worker:SetScript("OnUpdate", ReadBatch)
 
 local events = CreateFrame("Frame")
+events:RegisterEvent("ADDON_LOADED")
 events:RegisterEvent("AUCTION_HOUSE_SHOW")
 events:RegisterEvent("AUCTION_HOUSE_CLOSED")
 events:RegisterEvent("REPLICATE_ITEM_LIST_UPDATE")
-events:SetScript("OnEvent", function(_, event)
-    if event == "AUCTION_HOUSE_SHOW" then
+events:SetScript("OnEvent", function(_, event, arg1)
+    if event == "ADDON_LOADED" then
+        if arg1 == "Blizzard_AuctionHouseUI" then CreateButton() end
+    elseif event == "AUCTION_HOUSE_SHOW" then
         ahOpen = true
-        CreateButton()                           -- AuctionHouseFrame is load-on-demand
+        -- AuctionHouseFrame is load-on-demand and may not exist yet when this event reaches us.
+        CreateButton()
+        if not button and C_Timer then C_Timer.After(0, CreateButton) end
         Refresh()
     elseif event == "AUCTION_HOUSE_CLOSED" then
         ahOpen = false
