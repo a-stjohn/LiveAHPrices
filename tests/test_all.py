@@ -551,6 +551,27 @@ C_Item.GetItemInfo = function(id)
   if n then return n, "|cffffffff|Hitem:" .. id .. "::::|h[" .. n .. "]|h|r", 1, 1, 1, "", "", 20, "", 134400, sellPrices[id] end
 end
 function link(id, name) return "|cffffffff|Hitem:" .. id .. "::::::::60:::::|h[" .. name .. "]|h|r" end
+cursor = nil                        -- { id, n } of the item held on the cursor
+function GetCursorInfo() if cursor then return "item", cursor.id end end
+C_Cursor = { GetCursorItem = function() return cursor and { n = cursor.n } end }
+C_Item.GetStackCount = function(loc) return loc.n end
+function hooksecurefunc(t, name, fn)
+  if type(t) == "string" then t, name, fn = _G, t, name end
+  local orig = t[name] or function() end
+  t[name] = function(...) local r = orig(...); fn(...); return r end
+end
+C_Container.SplitContainerItem = function(bag, slot, count) cursor = { id = cursor and cursor.id, n = count } end
+bags = {}                           -- ["bag:slot"] = { itemID, stackCount }
+local slotInfo = C_Container.GetContainerItemInfo
+C_Container.GetContainerItemInfo = function(bag, slot) return bags[bag .. ":" .. slot] or slotInfo(bag, slot) end
+C_Container.PickupContainerItem = function(bag, slot)
+  local it = bags[bag .. ":" .. slot]
+  cursor = it and { id = it.itemID, n = it.stackCount }
+end
+function DeleteCursorItem() cursor = nil end
+function pickup(id, n) cursor = { id = id, n = n }; fire("CURSOR_CHANGED") end
+function split(id, n) cursor = { id = id, n = 99 }; C_Container.SplitContainerItem(0, 1, n); fire("CURSOR_CHANGED") end
+function delete() DeleteCursorItem(); fire("CURSOR_CHANGED") end
 function loot(id, name, n) fire("CHAT_MSG_LOOT", "You receive loot: " .. link(id, name) .. (n and ("x" .. n) or "") .. ".") end
 """
 
@@ -656,6 +677,54 @@ def test_gph():
     assert s.excluded[2447] is None and G.Totals().total == 8239 + 600 and "excluded" not in f.sub.text
     s["items"][2447] = 5
 
+    # deleting looted items takes them off, never more than were looted this session
+    g.loot(4306, "Silk Cloth", 10)
+    g.split(4306, 3)
+    g.delete()
+    assert s["items"][4306] == 7
+    g.pickup(4306, 20)                            # 7 looted + 13 already in the bags
+    g.delete()
+    assert s["items"][4306] is None and s.links[4306] is None
+    assert not any("Silk Cloth" in r.left.text for r in f.rows.values() if r.shown)
+    g.pickup(2447, 5)
+    g.cursor = None
+    fire("CURSOR_CHANGED")                        # put back down: a later delete isn't this item
+    g.DeleteCursorItem()
+    assert s["items"][2447] == 5
+    g.pickup(2589, None)                          # unknown count: the whole item goes
+    g.delete()
+    assert s["items"][2589] is None
+    g.loot(2589, "Linen Cloth")
+    g.loot(2589, "Linen Cloth", 2)
+    assert G.Totals().total == 8239
+    # an addon (DeleteCheapestItem) picks up and deletes at once: CURSOR_CHANGED only arrives afterwards
+    g.loot(4306, "Silk Cloth", 10)
+    g.bags["1:4"] = lua.table_from({"itemID": 4306, "stackCount": 4})
+    lua.execute("C_Container.PickupContainerItem(1, 4); DeleteCursorItem()")
+    fire("CURSOR_CHANGED")
+    assert s["items"][4306] == 6
+    lua.execute("C_Container.PickupContainerItem(1, 4); DeleteCursorItem()")
+    lua.execute("C_Container.PickupContainerItem(1, 4); DeleteCursorItem()")
+    assert s["items"][4306] is None
+    g.bags["1:4"] = None
+    # the cursor reads empty while the delete box is up; the item is pinned when the box opens
+    g.loot(4306, "Silk Cloth", 10)
+    g.pickup(4306, 4)
+    g.cursor = None
+    fire("CURSOR_CHANGED")
+    fire("DELETE_ITEM_CONFIRM", "Silk Cloth")
+    g.DeleteCursorItem()
+    assert s["items"][4306] == 6
+    # put down earlier, then a different item's box: the old pickup isn't it
+    g.pickup(4306, 6)
+    g.cursor = None
+    fire("CURSOR_CHANGED")
+    fire("DELETE_ITEM_CONFIRM", "Peacebloom")
+    g.DeleteCursorItem()
+    assert s["items"][4306] == 6
+    s["items"][4306] = None
+    assert G.Totals().total == 8239
+
     # more than 8 kinds of item: the rest are summed in one row
     for i in range(10):
         g.loot(20000 + i, f"Junk {i}")
@@ -705,6 +774,17 @@ def test_gph():
     assert same(G.Session(), s)
     g.wait(40)
     assert G.Totals().elapsed == 1900
+
+    # party loot shares: coin that arrives without a PLAYER_MONEY still counts
+    coin = s.coin
+    g.money = g.money + 1234
+    fire("CHAT_MSG_MONEY", "Your share of the loot is 12 Silver, 34 Copper.")
+    assert s.coin == coin + 1234
+    g.money = g.money + 500                       # no event at all: picked up on the next tick
+    g.tick(70)
+    assert s.coin == coin + 1734
+    g.earn(0)
+    assert s.coin == coin + 1734                  # never counted twice
 
     # reset needs a second click within 3 seconds
     f.reset.scripts.OnClick(f.reset)

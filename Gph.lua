@@ -193,6 +193,99 @@ local function OnLoot(msg)
     if Refresh then Refresh() end
 end
 
+-------------------------------------------------------------------------------- deleting
+
+-- The item on the cursor. DeleteCursorItem can only be post-hooked, when the cursor is already
+-- empty, so this is remembered on pickup. n = nil: count unknown, deleting drops the whole item.
+local held
+-- The cursor may already read empty while the "Delete this item?" box is up, so the last item held
+-- is kept and pinned when the box opens.
+local lastHeld, confirming
+local debugDelete               -- /gph debug: trace cursor and delete events in chat
+
+local function Trace(...)
+    if debugDelete then print("|cff33ff99gph debug|r:", ...) end
+end
+
+local function CursorItemID()
+    local kind, id = GetCursorInfo()
+    if kind == "item" and type(id) == "number" and not IsSecret(id) then return id end
+end
+
+local function ItemName(id)
+    local getInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+    local ok, name = pcall(getInfo, id)
+    if ok and type(name) == "string" and not IsSecret(name) then return name end
+end
+
+local function OnCursorChanged()
+    local id = CursorItemID()
+    Trace("CURSOR_CHANGED", GetCursorInfo())
+    if not id then
+        if held then lastHeld = held end
+        held = nil
+        return
+    end
+    confirming = nil
+    if held and held.id == id and held.split then return end   -- the split hook already knows the count
+    local n
+    local loc = C_Cursor and C_Cursor.GetCursorItem and C_Cursor.GetCursorItem()
+    if loc and C_Item and C_Item.GetStackCount then
+        local ok, c = pcall(C_Item.GetStackCount, loc)
+        if ok and type(c) == "number" and not IsSecret(c) and c > 0 then n = c end
+    end
+    held = { id = id, n = n }
+end
+
+-- Addons like DeleteCheapestItem pick up and delete in one go, before CURSOR_CHANGED is delivered.
+local function OnPickup(bag, slot)
+    local id = CursorItemID()
+    if not id then return end
+    local info = C_Container.GetContainerItemInfo and C_Container.GetContainerItemInfo(bag, slot)
+    local n = info and info.itemID == id and info.stackCount or nil   -- a swap leaves another item in the slot
+    if type(n) ~= "number" or IsSecret(n) or n < 1 then n = nil end
+    held, confirming = { id = id, n = n }, nil
+    Trace("pickup", bag, slot, id, n)
+end
+
+local function OnDeleteConfirm(name)
+    local h = held or lastHeld
+    Trace("DELETE_ITEM_CONFIRM", name, h and h.id, h and h.n)
+    if not h then return end
+    local hn = ItemName(h.id)
+    if type(name) == "string" and not IsSecret(name) and hn and hn ~= name then return end   -- stale pickup
+    confirming = h
+end
+
+-- The cursor item still points at the whole stack after a split, so the split amount comes from here.
+local function OnSplit(_, _, count)
+    local id = CursorItemID()
+    if id and type(count) == "number" and count > 0 then held, confirming = { id = id, n = count, split = true }, nil end
+end
+
+local function OnDelete()
+    local h = held or confirming
+    held, lastHeld, confirming = nil, nil, nil
+    local have = h and session and session.items[h.id]
+    Trace("DeleteCursorItem", h and h.id, h and h.n, "looted:", have)
+    if not have then return end
+    local left = have - min(have, h.n or have)       -- only loot from this session can be taken off
+    if left > 0 then
+        session.items[h.id] = left
+    else
+        session.items[h.id], session.links[h.id] = nil, nil
+        if session.excluded then session.excluded[h.id] = nil end
+    end
+    if Refresh then Refresh() end
+end
+
+if hooksecurefunc then
+    hooksecurefunc("DeleteCursorItem", OnDelete)
+    if C_Container and C_Container.PickupContainerItem then hooksecurefunc(C_Container, "PickupContainerItem", OnPickup) end
+    if C_Container and C_Container.SplitContainerItem then hooksecurefunc(C_Container, "SplitContainerItem", OnSplit) end
+    if SplitContainerItem then hooksecurefunc("SplitContainerItem", OnSplit) end
+end
+
 -------------------------------------------------------------------------------- valuation
 
 -- Vendor sell price and quality (0 = poor/grey) of one item.
@@ -609,6 +702,10 @@ SlashCmdList.LIVEAHPRICESGPH = function(msg)
         local cfg = UIConfig()
         cfg.expanded = not cfg.expanded
         SetShown(true)
+    elseif msg == "debug" then
+        debugDelete = not debugDelete
+        Say(debugDelete and "delete tracing on." or "delete tracing off.")
+        return
     else
         Say("/gph: show/hide the tracker · /gph reset · /gph pause · /gph details")
         return
@@ -634,14 +731,22 @@ for _, event in ipairs({ "PLAYER_CAMPING", "PLAYER_QUITING", "LOGOUT_CANCEL" }) 
     pcall(ev.RegisterEvent, ev, event)
 end
 ev:RegisterEvent("PLAYER_MONEY")
+-- A party's split coin ("Your share of the loot is...") can arrive without a PLAYER_MONEY.
+pcall(ev.RegisterEvent, ev, "CHAT_MSG_MONEY")
 ev:RegisterEvent("CHAT_MSG_LOOT")
+ev:RegisterEvent("CURSOR_CHANGED")
+pcall(ev.RegisterEvent, ev, "DELETE_ITEM_CONFIRM")
 for event in pairs(WINDOW_EVENTS) do
     pcall(ev.RegisterEvent, ev, event)       -- not every client has every window (e.g. guild bank)
 end
 ev:SetScript("OnEvent", function(_, event, arg1)
     if event == "CHAT_MSG_LOOT" then
         OnLoot(arg1)
-    elseif event == "PLAYER_MONEY" then
+    elseif event == "CURSOR_CHANGED" then
+        OnCursorChanged()
+    elseif event == "DELETE_ITEM_CONFIRM" then
+        OnDeleteConfirm(arg1)
+    elseif event == "PLAYER_MONEY" or event == "CHAT_MSG_MONEY" then
         OnMoney()
     elseif WINDOW_EVENTS[event] then
         local w, open = WINDOW_EVENTS[event][1], WINDOW_EVENTS[event][2]
@@ -676,6 +781,7 @@ ev:SetScript("OnUpdate", function(_, dt)
     if acc < TICK then return end
     acc = 0
     if campedAt and time() - campedAt > CAMP_MAX then StopCamping() end   -- cancel we didn't hear about
+    OnMoney()   -- catches money that changed with no event, or before GetMoney() caught up
     Checkpoint()
     Refresh()
 end)
