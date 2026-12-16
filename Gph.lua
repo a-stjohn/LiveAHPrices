@@ -98,13 +98,20 @@ local function StopCamping()
     campedAt = nil
 end
 
+-- A 0 at login may just be the balance not loaded yet: the first real reading becomes the baseline
+-- instead of counting as looted. (A character that truly has 0 loses only its first coin.)
+local function Baseline()
+    local m = GetMoney and GetMoney()
+    if m ~= 0 then return m end
+end
+
 local function Reset()
     local db = ns.GetDB and ns.GetDB()
     if not db then return end
     db.gph = db.gph or {}
     session = NewSession()
     db.gph[CharKey()] = session
-    lastMoney = GetMoney and GetMoney()
+    lastMoney = Baseline()
 end
 
 -------------------------------------------------------------------------------- money
@@ -128,10 +135,18 @@ local function MoneyBucket()
     end
 end
 
-local function OnMoney()
+-- While zoning (e.g. into an instance) GetMoney() can read 0 until the server resends the balance.
+-- Taken at face value, the whole balance is booked as spent, then as looted when it comes back.
+-- A real drop to 0 comes with PLAYER_MONEY, so only that event is trusted with a 0.
+local function OnMoney(fromMoneyEvent)
     local m = GetMoney and GetMoney()
     if type(m) ~= "number" or IsSecret(m) then return end
-    local d = lastMoney and (m - lastMoney) or 0
+    if not lastMoney then
+        if m ~= 0 then lastMoney = m end
+        return
+    end
+    if m == 0 and not fromMoneyEvent then return end
+    local d = m - lastMoney
     lastMoney = m
     if d == 0 or not session or not session.since then return end
     local bucket = MoneyBucket()
@@ -749,7 +764,7 @@ ev:SetScript("OnEvent", function(_, event, arg1)
     elseif event == "DELETE_ITEM_CONFIRM" then
         OnDeleteConfirm(arg1)
     elseif event == "PLAYER_MONEY" or event == "CHAT_MSG_MONEY" then
-        OnMoney()
+        OnMoney(event == "PLAYER_MONEY")
     elseif WINDOW_EVENTS[event] then
         local w, open = WINDOW_EVENTS[event][1], WINDOW_EVENTS[event][2]
         isOpen[w] = open
@@ -761,7 +776,7 @@ ev:SetScript("OnEvent", function(_, event, arg1)
         session = db.gph[CharKey()]
         if not session then Reset() end
         session.since = (not session.paused) and time() or nil   -- time spent logged out never counts
-        lastMoney = GetMoney and GetMoney()
+        lastMoney = Baseline()
         if UIConfig().shown then
             ui = ui or BuildUI()
             ui:Show()

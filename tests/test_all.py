@@ -797,6 +797,28 @@ def test_gph():
     g.earn(0)
     assert s.coin == coin + 1734                  # never counted twice
 
+    # zoning into an instance: GetMoney() reads 0 for a moment, then the balance (plus a little loot)
+    coin, spent, balance = s.coin, s.spent, g.money
+    g.money = 0
+    g.tick(70)
+    g.money = balance + 4600
+    g.tick(70)
+    assert s.coin == coin + 4600 and s.spent == spent, (s.coin - coin, s.spent - spent)
+    # the balance not loaded yet at login: the first real reading is the baseline, not loot
+    fire("PLAYER_LOGOUT")
+    g.money = 0
+    fire("PLAYER_LOGIN")
+    g.tick(70)
+    g.money = balance + 4600
+    g.tick(70)
+    g.earn(100)
+    assert s.coin == coin + 4700 and s.spent == spent
+    # spending down to exactly 0 is real when PLAYER_MONEY says so
+    g.earn(-g.money)
+    assert s.spent == spent + balance + 4700
+    g.earn(balance)
+    assert s.coin == coin + 4700 + balance
+
     # reset needs a second click within 3 seconds
     f.reset.scripts.OnClick(f.reset)
     assert same(G.Session(), s) and f.reset.text == "Sure?"
