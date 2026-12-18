@@ -29,7 +29,6 @@ Type `/ahprices` (or `/ahs help`, `/gph help`) in game to list these:
 | `/ahprices scan` | Scan the whole AH, same as its **Scan AH** button (the AH must be open) |
 | `/ahs [name or id]` | Search prices from anywhere. `/ahs` alone opens or closes the window |
 | `/ahsell` | Show or hide the sell list (the AH must be open) |
-| `/ahsell undercut [amount]` | How much suggested prices undercut the cheapest listing: `1c` (the default), `5s`, `1g`... |
 | `/gph` | Show or hide the gold-per-hour tracker |
 | `/gph reset` | Start a new gold-per-hour session |
 | `/gph pause` | Pause or resume the gold-per-hour timer |
@@ -59,12 +58,13 @@ The price data only has item ids, so the addon gets item names from the game cli
 
 At the auction house, click **Sell list** (next to **Scan AH**) to open a panel beside the AH window. Put the items you sell on it once, and each visit is a few clicks of **Post next**, with no dragging items around or typing prices.
 
-- **Adding items:** Alt-click an item in your bags, drag it onto the panel, or click **Add from bags** to add every unbound, non-junk item in your bags that has an AH price. The list is saved, so items you sell often stay on it between visits. Items you don't have right now are greyed out at the bottom.
-- **Prices:** when the panel opens, the addon searches the AH for each item you're carrying (a few per second) and suggests 1 copper under the cheapest listing that isn't yours. If the only listings are yours, it matches your price instead of undercutting yourself. Without a fresh search it uses the newest price it has, and if nothing is listed, the API snapshot's market price. It never suggests less than the vendor price after the AH's 5% cut (shown in orange). Hover an item to see where its price came from.
+- **Adding items:** Alt-click an item in your bags, drag it onto the panel, or click **Add from bags** to add every unbound, non-junk item in your bags that has an AH price. The list lasts one visit: it's empty each time you open the AH, and an item leaves it once none of it is left in your bags, for example after posting it.
+- **Prices:** when the panel opens, the addon searches the AH for each item you're carrying (a few per second) and suggests the lowest buyout listed right now, yours included, with no undercut. The **AH min** column shows that lowest buyout (blue when it's your own listing). Only these live searches count: until an item's search answers, its price box stays empty and it isn't posted, and if nothing is listed you type a price. Saved, scan and API prices are never used here, since they can be hours old. It never suggests less than the vendor price after the AH's 5% cut (shown in orange). Hover an item to see where its price came from.
+- **Checking an item:** click an item to open its listings in the AH's own Buy view. That search also refreshes the item's **AH min**, suggested price, and the price in its tooltips. Shift-click links it in chat.
 - **Your own price:** type into the price box, for example `1g 20s`, `45s`, `75c`, or `1.5` for 1g 50s. Typed prices are white, suggested ones green. Clear the box to go back to the suggestion.
 - **Posting:** **Post next** posts the first item on the list that's in your bags and has a price: everything you have of it, at the chosen duration (2, 8 or 24 hours). Herbs, ore, cloth and other commodities go up as one auction. Other items go up as one auction per copy. The line above the buttons shows what's next, the total, and the deposit. Each post waits for the server to confirm it before the next one can go.
 - **One click per auction:** the game only lets an addon post an auction while you're clicking or pressing a key, so no addon can post the whole list from a single click. To post by key, make a macro with `/click LiveAHPricesPostButton` and put it on your action bars or a key binding, then press it once per item.
-- Click the red **x** to remove an item. **Add from bags** then leaves it alone, but Alt-click or drag brings it back.
+- Click the red **x** to remove an item. **Add from bags** then leaves it alone for the rest of the visit, but Alt-click or drag brings it back.
 
 ## Gold per hour: `/gph`
 

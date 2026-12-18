@@ -7,7 +7,7 @@ local _, ns = ...
 local Sell = {}
 ns.Sell = Sell
 
-local ROWS, ROW_H, WIDTH = 14, 20, 380
+local ROWS, ROW_H, WIDTH = 14, 20, 460
 local DURATIONS = { "2h", "8h", "24h" }   -- Forever's post durations, by the index the API takes
 local POST_TIMEOUT = 20                   -- seconds to wait for the server to confirm a post
 local CONFIRM_TIMEOUT = 60                -- seconds a server price warning waits for your confirm click
@@ -22,34 +22,36 @@ local function Num(v) if type(v) == "number" and not IsSecret(v) then return v e
 local ahOpen = false
 local panel, toggle
 local bags = {}          -- [itemID] = { count, bag, slot, quality, link, sameLink }, unbound items only
-local fresh = {}         -- [itemID] = { comp = cheapest other seller (per unit), own = your cheapest, at }
+local fresh = {}         -- [itemID] = { comp = cheapest other seller (per unit), own = your cheapest, at },
+                         -- from this AH visit only
 local pending            -- the post waiting for the server's answer
 local postToken, searchToken = 0, 0
 local searching          -- itemID of the search in flight
 local searchQueue = {}
 local posted = {}        -- [itemID] = bag count when its post was confirmed; skipped until the bags change
-local display = {}       -- list order, items in your bags first
+local display = {}       -- list order
+-- The list itself lasts one AH visit: it starts empty each time the AH opens.
+local items = {}         -- itemIDs in the order added
+local prices = {}        -- [itemID] = copper you typed
+local ignore = {}        -- [itemID] = true: removed, so "Add from bags" skips it
 local offset = 0
 local lastError
+local selected           -- itemID last opened in the AH's Buy view
 
--- db.sell = { items = { itemID, ... }, prices = { [itemID] = copper you typed },
---             ignore = { [itemID] = true } (removed; "Add from bags" skips them), duration, undercut, shown }
+-- db.sell = { duration, shown }
 local function SDB()
     local db = ns.GetDB and ns.GetDB()
     if not db then return nil end
     local s = db.sell or {}
     db.sell = s
-    s.items, s.prices, s.ignore = s.items or {}, s.prices or {}, s.ignore or {}
+    s.items, s.prices, s.ignore, s.lastPost = nil, nil, nil, nil   -- older versions saved the list
     s.duration = s.duration or 3
-    s.undercut = s.undercut or 1
     if s.shown == nil then s.shown = true end
     return s
 end
 
 local function InList(id)
-    local s = SDB()
-    if not s then return false end
-    for i, v in ipairs(s.items) do if v == id then return i end end
+    for i, v in ipairs(items) do if v == id then return i end end
     return false
 end
 
@@ -168,35 +170,28 @@ local function VendorFloor(id)
     if v and v > 0 then return math.ceil(v / (1 - AH_CUT)) end
 end
 
--- Price per unit to post at, why, and whether the vendor floor raised it. nil when there's nothing to go on.
-function Sell.Suggest(id)
-    local s = SDB()
-    local typed = s and s.prices[id]
-    if typed then return typed, "the price you typed" end
-    local undercut = s and s.undercut or 1
-    local price, why
+-- Cheapest buyout from this AH visit's search, yours included, and whether it's yours.
+local function LiveMin(id)
     local f = fresh[id]
-    if f and f.comp then
-        price, why = f.comp - undercut, "undercuts the cheapest listing (searched " .. ns.Ago(f.at) .. ")"
-    elseif f and f.own then
-        price, why = f.own, "matches your own cheapest listing; nobody else is selling"
-    else
-        local p = LiveAHPrices_GetPrice(id)
-        if not f and p and p.qty > 0 then
-            price, why = p.min - undercut, "undercuts the " .. p.source .. " min from " .. ns.Ago(p.at)
-        else
-            -- Nothing listed right now: the snapshot's market price is the best guess left
-            local api = ns.apiItems and ns.apiItems[id]
-            if api and api[2] > 0 then price, why = api[2], "API market price; none listed right now" end
-        end
-    end
-    if not price then return nil, "no price data: type a price" end
-    price = math.max(1, math.floor(price))
+    if not f then return nil end
+    if f.comp and f.own then return math.min(f.comp, f.own), f.own < f.comp end
+    return f.comp or f.own, f.comp == nil and f.own ~= nil
+end
+
+-- Price per unit to post at, why, and whether the vendor floor raised it. Only live AH data counts:
+-- saved and API prices can be hours old, so an item waits for its search instead.
+function Sell.Suggest(id)
+    local typed = prices[id]
+    if typed then return typed, "the price you typed" end
+    local f = fresh[id]
+    if not f then return nil, "waiting for the AH search. Click the item to search it now, or type a price" end
+    local price = LiveMin(id)
+    if not price then return nil, "none listed on the AH right now: type a price" end
     local floor = VendorFloor(id)
     if floor and price < floor then
         return floor, "raised to the vendor price: below this, a vendor pays more than the AH after its 5% cut", true
     end
-    return price, why
+    return price, "the lowest buyout on the AH (searched " .. ns.Ago(f.at) .. ")"
 end
 
 -------------------------------------------------------------------------------- price searches
@@ -221,8 +216,6 @@ local function SearchKey(id)
 end
 
 local function QueueSearches()
-    local s = SDB()
-    if not s then return end
     wipe(searchQueue)
     for _, id in ipairs(display) do
         if bags[id] then searchQueue[#searchQueue + 1] = id end
@@ -310,14 +303,67 @@ local function OnItemResults(key)
     Fresh(id, comp, own)
 end
 
+-------------------------------------------------------------------------------- showing an item in the AH
+
+local function KeyIsCommodity(key)
+    local info = C_AuctionHouse.GetItemKeyInfo and C_AuctionHouse.GetItemKeyInfo(key)
+    if type(info) ~= "table" or IsSecret(info.isCommodity) then return nil end
+    return info.isCommodity == true
+end
+
+-- Opens the item's listings in the AH's own Buy view. That search fires the same result events as
+-- ours, so it refreshes this list's price and the saved price the tooltips show.
+local function ShowInAH(id, tries)
+    local ahf, modes = AuctionHouseFrame, AuctionHouseFrameDisplayMode
+    if not (ahOpen and ahf and ahf.SetDisplayMode and modes) then P("open the Auction House first.") return end
+    local key = SearchKey(id)
+    if not key then return end
+    selected = id
+    Refresh()
+    local commodity = IsCommodity(ItemLocationFor(id))
+    if commodity == nil then commodity = KeyIsCommodity(key) end
+    if commodity == nil then
+        -- GetItemKeyInfo asks the server the first time and usually has the answer a moment later
+        tries = (tries or 0) + 1
+        if tries <= 5 and C_Timer then
+            C_Timer.After(0.3, function() if selected == id and ahOpen then ShowInAH(id, tries) end end)
+        else
+            P(Name(id) .. ": the game hasn't loaded this item's details yet. Click it again in a moment.")
+        end
+        return
+    end
+    local ok, err = pcall(function()
+        -- The Buy views send their search from OnShow, for whatever item they hold by then, so the
+        -- item goes in before the mode switch (the AH's own browse click does the same). A view that
+        -- is already showing gets no OnShow, so it's asked to search directly.
+        local contexts = AuctionHouseSearchContext or {}
+        local frame, mode, context
+        if commodity then
+            frame, mode, context = ahf.CommoditiesBuyFrame, modes.CommoditiesBuy, contexts.BuyCommodities
+            frame:SetItemIDAndPrice(id, LiveMin(id) or 0)
+        else
+            frame, mode, context = ahf.ItemBuyFrame, modes.ItemBuy, contexts.BuyItems
+            frame:SetItemKey(key)
+        end
+        local wasShown = frame.IsShown and frame:IsShown()
+        ahf:SetDisplayMode(mode)
+        if wasShown and context and ahf.RefreshSearchResults then ahf:RefreshSearchResults(context, key) end
+    end)
+    if not ok then P("couldn't show " .. Name(id) .. " in the Auction House: " .. tostring(err)) end
+end
+
+function Sell.ShowInAH(id) ShowInAH(id) end
+
 -------------------------------------------------------------------------------- list
 
+-- Items no longer in the bags (posted, sold, mailed...) leave the list.
 local function Rebuild()
+    for i = #items, 1, -1 do
+        local id = items[i]
+        if not bags[id] then table.remove(items, i); prices[id] = nil end
+    end
     wipe(display)
-    local s = SDB()
-    if not s then return end
-    for _, id in ipairs(s.items) do if bags[id] then display[#display + 1] = id end end
-    for _, id in ipairs(s.items) do if not bags[id] then display[#display + 1] = id end end
+    for i, id in ipairs(items) do display[i] = id end
 end
 
 -- How many to post: a commodity goes up as one auction of everything; items go up as one auction
@@ -356,12 +402,15 @@ local function CountPostable()
 end
 
 function Sell.Add(id)
-    local s = SDB()
-    if not s or not id then return false end
-    s.ignore[id] = nil
+    if not id then return false end
+    ignore[id] = nil
     if InList(id) then return false end
-    s.items[#s.items + 1] = id
     ScanBags()
+    if not bags[id] then
+        P(Name(id) .. " isn't in your bags. The sell list only takes items you can post now.")
+        return false
+    end
+    items[#items + 1] = id
     Rebuild()
     searchQueue[#searchQueue + 1] = id
     NextSearch()
@@ -370,12 +419,11 @@ function Sell.Add(id)
 end
 
 function Sell.Remove(id)
-    local s = SDB()
     local i = InList(id)
     if not i then return end
-    table.remove(s.items, i)
-    s.prices[id] = nil
-    s.ignore[id] = true
+    table.remove(items, i)
+    prices[id] = nil
+    ignore[id] = true
     if pending and pending.id == id and pending.warning then pending = nil end
     Rebuild()
     Refresh()
@@ -391,12 +439,10 @@ end
 
 -- Adds every unbound, non-junk item in your bags that has an AH price, except ones you removed.
 function Sell.AddFromBags()
-    local s = SDB()
-    if not s then return 0 end
     ScanBags()
     local found = {}
     for id, b in pairs(bags) do
-        if not InList(id) and not s.ignore[id] and (b.quality or 1) >= 1 and LiveAHPrices_GetPrice(id) and Sellable(id) then
+        if not InList(id) and not ignore[id] and (b.quality or 1) >= 1 and LiveAHPrices_GetPrice(id) and Sellable(id) then
             found[#found + 1] = id
         end
     end
@@ -405,7 +451,7 @@ function Sell.AddFromBags()
         if x.bag ~= y.bag then return x.bag < y.bag end
         return x.slot < y.slot
     end)
-    for _, id in ipairs(found) do s.items[#s.items + 1] = id end
+    for _, id in ipairs(found) do items[#items + 1] = id end
     Rebuild()
     for _, id in ipairs(found) do searchQueue[#searchQueue + 1] = id end
     NextSearch()
@@ -429,8 +475,6 @@ local function Done(ok, msg)
         if b and b.count >= p.before then posted[p.id] = p.before end
         local f = fresh[p.id]
         if f then f.own = math.min(f.own or p.price, p.price) end
-        local s = SDB()
-        if s then s.lastPost = { id = p.id, qty = p.qty, price = p.price, at = time() } end
         P(string.format("posted %s x%d at %s each.", Link(p.id), p.qty, ns.Money(p.price)))
     else
         lastError = Name(p.id) .. ": " .. (msg or "the post failed")
@@ -546,12 +590,21 @@ local function UpdateRows()
         if id then
             local b = bags[id]
             local price, _, floored = Sell.Suggest(id)
-            local typed = SDB().prices[id] ~= nil
+            local typed = prices[id] ~= nil
             row.icon:SetTexture(Icon(id))
             row.icon:SetDesaturated(not b)
             row.name:SetText(Name(id))
             if b then row.name:SetTextColor(Color(id)) else row.name:SetTextColor(0.5, 0.5, 0.5) end
             row.have:SetText(b and ns.Count(b.count) or "0")
+            local min, yours = LiveMin(id)
+            if min then
+                row.min:SetText(PlainMoney(min))
+                if yours then row.min:SetTextColor(0.5, 0.8, 1) else row.min:SetTextColor(1, 1, 1) end
+            else
+                row.min:SetText(fresh[id] and "none" or "-")
+                row.min:SetTextColor(0.6, 0.6, 0.6)
+            end
+            if id == selected then row:LockHighlight() else row:UnlockHighlight() end
             if not row.box:HasFocus() then
                 row.shownText = price and PlainMoney(price) or ""
                 row.box:SetText(row.shownText)
@@ -629,8 +682,13 @@ local function OnRowEnter(row)
     GameTooltip:AddLine(" ")
     GameTooltip:AddLine("Sell list: " .. (price and ns.Money(price) .. " each, " or "") .. why, 1, 1, 1, true)
     local f = fresh[id]
-    if f and f.own then GameTooltip:AddLine("Your cheapest listing: " .. ns.Money(f.own), 0.6, 0.6, 0.6) end
-    GameTooltip:AddLine("Clear the price box to go back to the suggested price. Shift-click: link in chat.", 0.6, 0.6, 0.6, true)
+    if f then
+        local min, yours = LiveMin(id)
+        GameTooltip:AddLine("Lowest buyout: " .. (min and ns.Money(min) .. (yours and " (yours)" or "") or "none listed")
+            .. ", searched " .. ns.Ago(f.at), 0.6, 0.6, 0.6)
+    end
+    GameTooltip:AddLine("Click: show its listings in the Auction House. Shift-click: link in chat. "
+        .. "Clear the price box to go back to the suggested price.", 0.6, 0.6, 0.6, true)
     GameTooltip:Show()
 end
 
@@ -638,6 +696,9 @@ local function OnRowClick(row)
     local id = row.itemID
     if not id then return end
     if GetCursorInfo and GetCursorInfo() == "item" then AddFromCursor() return end
+    local modified = (IsShiftKeyDown and IsShiftKeyDown()) or (IsControlKeyDown and IsControlKeyDown())
+        or (IsAltKeyDown and IsAltKeyDown())
+    if not modified then ShowInAH(id) return end
     local link = Link(id)
     if link and HandleModifiedItemClick then HandleModifiedItemClick(link) end
 end
@@ -649,13 +710,12 @@ local function OnPriceCommit(box)
     local text = box:GetText() or ""
     if text == row.shownText then return end   -- left the box without changing it
     local copper = Sell.ParseMoney(text)
-    local s = SDB()
     if copper == false then
         P("couldn't read \"" .. text .. "\" as a price. Try 1g 20s, 45s, 75c or 1.5 (gold).")
     elseif copper == nil then
-        s.prices[id] = nil
+        prices[id] = nil
     else
-        s.prices[id] = copper
+        prices[id] = copper
     end
     row.shownText = nil
     Refresh()
@@ -671,14 +731,16 @@ local function MakeRow(list, i)
     row.icon = row:CreateTexture(nil, "ARTWORK")
     row.icon:SetSize(16, 16)
     row.icon:SetPoint("LEFT", 4, 0)
-    row.name = MakeText(row, "GameFontHighlightSmall", "LEFT", 150)
+    row.name = MakeText(row, "GameFontHighlightSmall", "LEFT", 140)
     row.name:SetPoint("LEFT", 24, 0)
     row.have = MakeText(row, "GameFontHighlightSmall", "RIGHT", 40)
-    row.have:SetPoint("LEFT", 176, 0)
+    row.have:SetPoint("LEFT", 166, 0)
+    row.min = MakeText(row, "GameFontHighlightSmall", "RIGHT", 84)
+    row.min:SetPoint("LEFT", 212, 0)
 
     local box = CreateFrame("EditBox", nil, row, "InputBoxTemplate")
     box:SetSize(92, 18)
-    box:SetPoint("LEFT", 230, 0)
+    box:SetPoint("LEFT", 304, 0)
     box:SetAutoFocus(false)
     box:SetMaxLetters(20)
     box:SetFontObject("GameFontHighlightSmall")
@@ -689,14 +751,14 @@ local function MakeRow(list, i)
 
     local remove = CreateFrame("Button", nil, row)
     remove:SetSize(14, 14)
-    remove:SetPoint("LEFT", 326, 0)
+    remove:SetPoint("LEFT", 400, 0)
     remove:SetNormalTexture("Interface\\Buttons\\UI-StopButton")
     remove:SetHighlightTexture("Interface\\Buttons\\UI-StopButton", "ADD")
     remove:SetScript("OnClick", function() if row.itemID then Sell.Remove(row.itemID) end end)
     remove:SetScript("OnEnter", function(self)
         GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
         GameTooltip:AddLine("Remove from the sell list")
-        GameTooltip:AddLine("Add from bags won't add it again. Alt-click or drag it here to bring it back.", 1, 1, 1, true)
+        GameTooltip:AddLine("Add from bags won't add it again this visit. Alt-click or drag it here to bring it back.", 1, 1, 1, true)
         GameTooltip:Show()
     end)
     remove:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -765,9 +827,10 @@ local function BuildPanel()
         h:SetPoint("BOTTOMLEFT", list, "TOPLEFT", x, 4)
         h:SetText(text)
     end
-    Header("Item", 24, 150, "LEFT")
-    Header("In bags", 176, 40, "RIGHT")
-    Header("Price each", 230, 92, "LEFT")
+    Header("Item", 24, 140, "LEFT")
+    Header("In bags", 166, 40, "RIGHT")
+    Header("AH min", 212, 84, "RIGHT")
+    Header("Price each", 304, 92, "LEFT")
 
     f.rows = {}
     for i = 1, ROWS do f.rows[i] = MakeRow(list, i) end
@@ -858,7 +921,7 @@ local function OnAHShow()
     if not panel then return end
     ScanBags()
     Rebuild()
-    if SDB().shown then panel:Show() end
+    if SDB().shown then panel:Show(); QueueSearches() end
     Refresh()
 end
 
@@ -878,22 +941,9 @@ end
 SLASH_LIVEAHPRICESSELL1 = "/ahsell"
 SlashCmdList.LIVEAHPRICESSELL = function(msg)
     msg = string.match(msg or "", "^%s*(.-)%s*$")
-    local cmd, rest = string.match(msg, "^(%S*)%s*(.*)$")
-    cmd = string.lower(cmd or "")
-    local s = SDB()
+    local cmd = string.lower(string.match(msg, "^(%S*)") or "")
     if cmd == "" then
         Sell.Toggle()
-    elseif cmd == "undercut" then
-        local copper = rest == "0" and 0 or Sell.ParseMoney(rest)
-        if copper == nil then
-            P("undercut is " .. PlainMoney(s.undercut) .. ". Change it with /ahsell undercut 5s (or 1c, 1g...).")
-        elseif copper == false then
-            P("couldn't read \"" .. rest .. "\" as an amount. Try /ahsell undercut 1c, 5s or 1g.")
-        else
-            s.undercut = copper
-            P("suggested prices now undercut the cheapest listing by " .. PlainMoney(copper) .. ".")
-            Refresh()
-        end
     else
         if cmd ~= "help" then P("unknown command \"/ahsell " .. msg .. "\".") end
         ns.PrintHelp()
@@ -916,11 +966,14 @@ events:SetScript("OnEvent", function(_, event, arg1, arg2)
         if arg1 == "Blizzard_AuctionHouseUI" then Create() end
     elseif event == "AUCTION_HOUSE_SHOW" then
         ahOpen = true
+        wipe(items); wipe(prices); wipe(ignore); wipe(display)
+        offset, lastError = 0, nil
         -- AuctionHouseFrame is load-on-demand and may not exist yet when this event reaches us.
         if AuctionHouseFrame then OnAHShow() elseif C_Timer then C_Timer.After(0, OnAHShow) end
     elseif event == "AUCTION_HOUSE_CLOSED" then
         ahOpen = false
-        searching = nil
+        searching, selected = nil, nil
+        wipe(fresh)
         wipe(posted)
         wipe(searchQueue)
         Refresh()

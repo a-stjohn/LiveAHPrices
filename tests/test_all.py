@@ -1338,6 +1338,28 @@ function IsControlKeyDown() return false end
 cursor = nil
 function GetCursorInfo() if cursor then return "item", cursor, "item:" .. cursor end end
 function ClearCursor() cursor = nil end
+AuctionHouseFrameDisplayMode = { CommoditiesBuy = "commodities", ItemBuy = "item" }
+AuctionHouseSearchContext = { BuyCommodities = "buyCommodities", BuyItems = "buyItems" }
+-- Like Blizzard's: a Buy view searches from OnShow for the item it holds then, and not when it's already showing.
+shownInAH = {}
+local buyC = { context = "buyCommodities", IsShown = function(self) return self.shown end,
+               SetItemIDAndPrice = function(self, id, price) self.itemID, self.price = id, price end }
+local buyI = { context = "buyItems", IsShown = function(self) return self.shown end,
+               SetItemKey = function(self, key) self.itemKey = key end }
+AuctionHouseFrame.CommoditiesBuyFrame, AuctionHouseFrame.ItemBuyFrame = buyC, buyI
+function AuctionHouseFrame:RefreshSearchResults(context, key) shownInAH.query = { context = context, key = key } end
+function AuctionHouseFrame:SetDisplayMode(m)
+  local target = (m == "commodities" and buyC) or (m == "item" and buyI) or nil
+  shownInAH = { mode = m }
+  if target == buyC then shownInAH.id, shownInAH.price = buyC.itemID, buyC.price end
+  if target == buyI then shownInAH.key = buyI.itemKey end
+  for _, f in ipairs({ buyC, buyI }) do if f ~= target then f.shown = false end end
+  if target and not target.shown then
+    target.shown = true
+    local key = target == buyC and buyC.itemID and { itemID = buyC.itemID } or target.itemKey
+    if key then self:RefreshSearchResults(target.context, key) end
+  end
+end
 """
 
 
@@ -1370,26 +1392,49 @@ def test_sell():
     # Add from bags: unbound, not junk, priced, sellable; in bag order
     assert Sell.AddFromBags() == 2
     s = g.LiveAHPricesDB.sell
-    assert list(s["items"].values()) == [2447, 7777], list(s["items"].values())
+    assert s["items"] is None, "the list isn't saved"
     assert len(g.searches) == 1 and g.searches[1].itemID == 2447 and g.searches[1].itemSuffix is None
     rows = panel.rows
-    assert rows[1].itemID == 2447 and rows[1].have.text == "35" and rows[1].box.text == "4s 99c"  # cached min 500 - 1
-    assert post.text == "Post next (2)", post.text
+    assert rows[1].itemID == 2447 and rows[2].itemID == 7777 and not rows[3].shown
+    # saved and API prices don't count: nothing to post until the live search answers
+    assert rows[1].itemID == 2447 and rows[1].have.text == "35" and rows[1].box.text == "" and rows[1].min.text == "-"
+    assert post.text == "Nothing to post", post.text
+    assert "waiting for the AH search" in Sell.Suggest(2447)[1]
 
-    # the search: undercut the cheapest listing that isn't yours
+    # the search: match the lowest buyout, yours included, with no undercut
     fire("COMMODITY_SEARCH_RESULTS_UPDATED", 2447)
-    assert rows[1].box.text == "4s 79c", rows[1].box.text
+    assert rows[1].box.text == "4s 50c", rows[1].box.text
     assert list(rows[1].box.color.values()) == [0.4, 1, 0.4]      # green: suggested
+    assert rows[1].min.text == "4s 50c" and list(rows[1].min.color.values()) == [0.5, 0.8, 1]   # blue: yours
     g.timers[len(g.timers)]()                                      # next search: the exact bracers in the bags
     assert len(g.searches) == 2 and g.searches[2].itemID == 7777 and g.searches[2].itemSuffix == 2
     fire("ITEM_SEARCH_RESULTS_UPDATED", g.searches[2])
-    assert rows[2].box.text == "26g 98s 99c", rows[2].box.text
-    assert "Next: Peacebloom x35 at 0g04s79c = 1g67s65c (deposit 0g15s75c)" in panel.next.text, panel.next.text
+    assert rows[2].box.text == "26g 99s" and rows[2].min.text == "26g 99s", rows[2].box.text
+    assert list(rows[2].min.color.values()) == [1, 1, 1]
+    assert post.text == "Post next (2)", post.text
+    assert "Next: Peacebloom x35 at 0g04s50c = 1g57s50c (deposit 0g15s75c)" in panel.next.text, panel.next.text
+
+    # clicking an item opens its listings in the AH's Buy view; shift-click still links it
+    rows[1].scripts.OnClick(rows[1])
+    assert g.shownInAH.mode == "commodities" and g.shownInAH.id == 2447 and g.shownInAH.price == 450
+    q = g.shownInAH.query
+    assert q and q.context == "buyCommodities" and q.key.itemID == 2447, "the Buy view must search the clicked item"
+    rows[1].scripts.OnClick(rows[1])
+    q = g.shownInAH.query
+    assert q and q.key.itemID == 2447, "a Buy view already showing still searches"
+    rows[2].scripts.OnClick(rows[2])
+    assert g.shownInAH.mode == "item" and g.shownInAH.key.itemID == 7777 and g.shownInAH.key.itemSuffix == 2
+    q = g.shownInAH.query
+    assert q and q.context == "buyItems" and q.key.itemID == 7777 and q.key.itemSuffix == 2
+    g.shift = True
+    rows[1].scripts.OnClick(rows[1])
+    g.shift = False
+    assert g.shownInAH.mode == "item" and "item:2447" in g.clicked
 
     # post 1: all the Peacebloom as one commodity auction; one post at a time
     post.scripts.OnClick(post)
     p = g.posts[1]
-    assert (p.kind, p.slot, p.dur, p.qty, p.price) == ("commodity", 1, 3, 35, 479), (p.kind, p.slot, p.qty, p.price)
+    assert (p.kind, p.slot, p.dur, p.qty, p.price) == ("commodity", 1, 3, 35, 450), (p.kind, p.slot, p.qty, p.price)
     assert post.text == "Posting..."
     post.scripts.OnClick(post)
     assert len(g.posts) == 1 and "still waiting" in last()
@@ -1399,12 +1444,23 @@ def test_sell():
     assert post.text == "Post next (1)", post.text
     lua.execute("takeSlot(0, 1); takeSlot(0, 4)")
     fire("BAG_UPDATE_DELAYED")
-    assert rows[1].itemID == 7777 and rows[2].itemID == 2447 and rows[2].have.text == "0"
+    assert rows[1].itemID == 7777 and not rows[2].shown, "posted and gone from the bags: off the list"
+
+    # the client doesn't know yet whether it's a commodity: wait for the item key's details
+    lua.execute("realStatus = C_AuctionHouse.GetItemCommodityStatus;"
+                "C_AuctionHouse.GetItemCommodityStatus = function() return 0 end")
+    g.shownInAH = None
+    rows[1].scripts.OnClick(rows[1])
+    assert g.shownInAH is None
+    lua.execute("C_AuctionHouse.GetItemKeyInfo = function(key) return { isCommodity = false } end")
+    g.timers[len(g.timers)]()
+    assert g.shownInAH.mode == "item" and g.shownInAH.key.itemID == 7777
+    lua.execute("C_AuctionHouse.GetItemCommodityStatus = realStatus")
 
     # post 2: two identical bracers in one multi-post; the other suffix waits for the next click
     post.scripts.OnClick(post)
     p = g.posts[2]
-    assert (p.kind, p.slot, p.qty, p.bid, p.price) == ("item", 2, 2, None, 269899), (p.kind, p.slot, p.qty, p.price)
+    assert (p.kind, p.slot, p.qty, p.bid, p.price) == ("item", 2, 2, None, 269900), (p.kind, p.slot, p.qty, p.price)
     fire("AUCTION_HOUSE_AUCTION_CREATED", 2)
     assert Sell.Pending() is not None                              # a multi-post isn't done after the first
     fire("AUCTION_MULTISELL_UPDATE", 1, 2)
@@ -1419,30 +1475,36 @@ def test_sell():
     fire("AUCTION_HOUSE_AUCTION_CREATED", 3)
     lua.execute("takeSlot(0, 6)")
     fire("BAG_UPDATE_DELAYED")
-    assert post.text == "Nothing to post"
+    assert post.text == "Nothing to post" and not rows[1].shown and panel.empty.shown
 
     # Alt-click adds; the vendor floor beats a too-cheap suggestion; a typed price wins
     lua.execute("bagItems[0][10] = { itemID = 4306, stackCount = 8, quality = 1, hyperlink = 'item:4306' };"
                 "throttleReady = false")
     fire("BAG_UPDATE_DELAYED")
     g.HandleModifiedItemClick("item:4306")
-    assert 4306 not in list(s["items"].values()), "a plain modified click doesn't add"
+    assert not rows[1].shown, "a plain modified click doesn't add"
     g.altDown = True
     g.HandleModifiedItemClick("item:4306")
     g.altDown = False
-    assert list(s["items"].values())[-1] == 4306 and len(g.searches) == 2   # throttled: no search yet
+    assert rows[1].itemID == 4306 and len(g.searches) == 2   # throttled: no search yet
     row = rows[1]
-    assert row.itemID == 4306 and row.box.text == "3s 16c", row.box.text   # 300 / 0.95, not 200 - 1
-    assert list(row.box.color.values()) == [1, 0.6, 0.2]
-    row.box.SetText(row.box, "1g 2s 3c")
-    row.box.scripts.OnEditFocusLost(row.box)
-    assert s.prices[4306] == 10203 and row.box.text == "1g 2s 3c"
-    row.box.SetText(row.box, "lots")
-    row.box.scripts.OnEditFocusLost(row.box)
-    assert "couldn't read" in last() and s.prices[4306] == 10203
+    assert row.itemID == 4306 and row.box.text == "", row.box.text
     lua.execute("throttleReady = true")
     fire("AUCTION_HOUSE_THROTTLED_SYSTEM_READY")
     assert len(g.searches) == 3 and g.searches[3].itemID == 4306
+    lua.execute("local n, info = C_AuctionHouse.GetNumCommoditySearchResults, C_AuctionHouse.GetCommoditySearchResultInfo;"
+                "C_AuctionHouse.GetNumCommoditySearchResults = function(id) if id == 4306 then return 1 end return n(id) end;"
+                "C_AuctionHouse.GetCommoditySearchResultInfo = function(id, i) if id == 4306 then "
+                "return { unitPrice = 200, quantity = 5, numOwnerItems = 0 } end return info(id, i) end")
+    fire("COMMODITY_SEARCH_RESULTS_UPDATED", 4306)
+    assert row.box.text == "3s 16c" and row.min.text == "2s", row.box.text   # vendor floor: 300 / 0.95, not 200
+    assert list(row.box.color.values()) == [1, 0.6, 0.2]
+    row.box.SetText(row.box, "1g 2s 3c")
+    row.box.scripts.OnEditFocusLost(row.box)
+    assert Sell.Suggest(4306)[0] == 10203 and row.box.text == "1g 2s 3c"
+    row.box.SetText(row.box, "lots")
+    row.box.scripts.OnEditFocusLost(row.box)
+    assert "couldn't read" in last() and Sell.Suggest(4306)[0] == 10203
 
     # a server error fails the post and says why
     post.scripts.OnClick(post)
@@ -1469,28 +1531,36 @@ def test_sell():
 
     # remove: Add from bags leaves it alone afterwards, drag brings it back
     Sell.Remove(4306)
-    assert s.ignore[4306] and s.prices[4306] is None and 4306 not in list(s["items"].values())
+    assert not rows[1].shown
     assert Sell.AddFromBags() == 0 and "nothing new to add" in last()
     g.cursor = 4306
     panel.scripts.OnReceiveDrag(panel)
-    assert g.cursor is None and list(s["items"].values())[-1] == 4306 and not s.ignore[4306]
+    assert g.cursor is None and rows[1].itemID == 4306
+    assert row.box.text == "3s 16c", "removing forgets the typed price"
+    assert Sell.Add(5000) is False and "isn't in your bags" in last()
 
-    # duration button, undercut command, toggle
+    # duration button, toggle
     panel.duration.scripts.OnClick(panel.duration)
     assert s.duration == 1 and panel.duration.text == "Duration: 2h"
     g.SlashCmdList.LIVEAHPRICESSELL("undercut 5s")
-    assert s.undercut == 500 and "5s" in last()
-    g.SlashCmdList.LIVEAHPRICESSELL("undercut nope")
-    assert "couldn't read" in last() and s.undercut == 500
+    assert any("unknown command" in str(line) for line in g.printed.values())
     g.SlashCmdList.LIVEAHPRICESSELL("")
     assert not panel.shown and s.shown is False and Sell.toggle.text == "Sell list"
     g.SlashCmdList.LIVEAHPRICESSELL("")
     assert panel.shown and s.shown is True
     g.SlashCmdList.LIVEAHPRICESSELL("help")
-    assert any("/ahsell undercut" in str(line) for line in g.printed.values())
+    assert any("/ahsell" in str(line) for line in g.printed.values())
     fire("AUCTION_HOUSE_CLOSED")
     post.scripts.OnClick(post)
     assert "open the Auction House first" in last()
+    assert Sell.Suggest(7777)[0] is None, "live prices last one AH visit"
+    Sell.ShowInAH(7777)
+    assert "open the Auction House first" in last()
+
+    # the next visit starts with an empty list, and removed items are allowed again
+    fire("AUCTION_HOUSE_SHOW")
+    assert not rows[1].shown and panel.empty.shown and post.text == "Nothing to post"
+    assert Sell.AddFromBags() == 1 and rows[1].itemID == 4306 and row.box.text == ""
     print("lua: sell list OK")
 
 if __name__ == "__main__":
