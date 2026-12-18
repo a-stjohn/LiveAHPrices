@@ -12,6 +12,7 @@ local DURATIONS = { "2h", "8h", "24h" }   -- Forever's post durations, by the in
 local POST_TIMEOUT = 20                   -- seconds to wait for the server to confirm a post
 local CONFIRM_TIMEOUT = 60                -- seconds a server price warning waits for your confirm click
 local SEARCH_TIMEOUT = 5
+local SEARCH_TRIES = 3                    -- a search with no answer goes back in the queue this many times
 local FRESH_FOR = 120                     -- seconds before an item is searched again
 local AH_CUT = 0.05
 
@@ -28,6 +29,7 @@ local pending            -- the post waiting for the server's answer
 local postToken, searchToken = 0, 0
 local searching          -- itemID of the search in flight
 local searchQueue = {}
+local searchTries = {}   -- [itemID] = searches sent this visit without an answer
 local posted = {}        -- [itemID] = bag count when its post was confirmed; skipped until the bags change
 local display = {}       -- list order
 -- The list itself lasts one AH visit: it starts empty each time the AH opens.
@@ -239,7 +241,12 @@ function NextSearch()
                 local mine = searchToken
                 if C_Timer then
                     C_Timer.After(SEARCH_TIMEOUT, function()
-                        if searching == id and searchToken == mine then searching = nil; NextSearch() end
+                        if searching ~= id or searchToken ~= mine then return end
+                        -- a newer search, such as the AH's own Buy view, can replace ours unanswered
+                        searching = nil
+                        searchTries[id] = (searchTries[id] or 0) + 1
+                        if searchTries[id] < SEARCH_TRIES then searchQueue[#searchQueue + 1] = id end
+                        NextSearch()
                     end)
                 end
                 return
@@ -250,6 +257,7 @@ end
 
 local function Fresh(id, comp, own)
     fresh[id] = { comp = comp, own = own, at = time() }
+    searchTries[id] = nil
     if searching == id then
         searching = nil
         if C_Timer then C_Timer.After(0.2, NextSearch) else NextSearch() end
@@ -974,6 +982,7 @@ events:SetScript("OnEvent", function(_, event, arg1, arg2)
         ahOpen = false
         searching, selected = nil, nil
         wipe(fresh)
+        wipe(searchTries)
         wipe(posted)
         wipe(searchQueue)
         Refresh()

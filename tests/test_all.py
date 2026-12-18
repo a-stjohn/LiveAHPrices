@@ -1561,6 +1561,12 @@ def test_sell():
     fire("AUCTION_HOUSE_SHOW")
     assert not rows[1].shown and panel.empty.shown and post.text == "Nothing to post"
     assert Sell.AddFromBags() == 1 and rows[1].itemID == 4306 and row.box.text == ""
+    # a search with no answer goes back in the queue, a few times
+    sent = len(g.searches)
+    assert g.searches[sent].itemID == 4306
+    for _ in range(4):
+        g.timers[len(g.timers)]()
+    assert len(g.searches) == sent + 2 and g.searches[sent + 2].itemID == 4306, len(g.searches) - sent
     print("lua: sell list OK")
 
 if __name__ == "__main__":
