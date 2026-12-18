@@ -1,6 +1,6 @@
 # Live AH Prices (WoW: Forever)
 
-Adds auction house prices to item tooltips:
+Adds auction house prices to item tooltips, plus a sell list for posting at the AH:
 
 <img width="243" height="132" alt="image" src="https://github.com/user-attachments/assets/5b7af486-07a0-41f8-8640-8f46bef53049" />
 
@@ -28,6 +28,8 @@ Type `/ahprices` (or `/ahs help`, `/gph help`) in game to list these:
 | `/ahprices status` | Where prices come from, plus troubleshooting info |
 | `/ahprices scan` | Scan the whole AH, same as its **Scan AH** button (the AH must be open) |
 | `/ahs [name or id]` | Search prices from anywhere. `/ahs` alone opens or closes the window |
+| `/ahsell` | Show or hide the sell list (the AH must be open) |
+| `/ahsell undercut [amount]` | How much suggested prices undercut the cheapest listing: `1c` (the default), `5s`, `1g`... |
 | `/gph` | Show or hide the gold-per-hour tracker |
 | `/gph reset` | Start a new gold-per-hour session |
 | `/gph pause` | Pause or resume the gold-per-hour timer |
@@ -52,6 +54,17 @@ Type `/ahs` to open a search window, or `/ahs silk` to search right away. It sea
 - Hover a result for its tooltip with prices. Shift-click a result to link it in chat. Scroll with the mouse wheel; hold Shift to scroll a page at a time. `Esc` or `/ahs` closes it.
 
 The price data only has item ids, so the addon gets item names from the game client. It does this once per session, in the background, starting a few seconds after login, using about 3 ms per frame for a few frames. Items the client hasn't cached are fetched from the server and show up in results as they arrive; the status line shows progress. After that, each search is a single pass over about 7,000 names: about 2–3 ms for a fresh search and well under 1 ms per extra letter you type, since typing more only re-checks the previous matches.
+
+## Sell list: post a batch of items quickly
+
+At the auction house, click **Sell list** (next to **Scan AH**) to open a panel beside the AH window. Put the items you sell on it once, and each visit is a few clicks of **Post next**, with no dragging items around or typing prices.
+
+- **Adding items:** Alt-click an item in your bags, drag it onto the panel, or click **Add from bags** to add every unbound, non-junk item in your bags that has an AH price. The list is saved, so items you sell often stay on it between visits. Items you don't have right now are greyed out at the bottom.
+- **Prices:** when the panel opens, the addon searches the AH for each item you're carrying (a few per second) and suggests 1 copper under the cheapest listing that isn't yours. If the only listings are yours, it matches your price instead of undercutting yourself. Without a fresh search it uses the newest price it has, and if nothing is listed, the API snapshot's market price. It never suggests less than the vendor price after the AH's 5% cut (shown in orange). Hover an item to see where its price came from.
+- **Your own price:** type into the price box, for example `1g 20s`, `45s`, `75c`, or `1.5` for 1g 50s. Typed prices are white, suggested ones green. Clear the box to go back to the suggestion.
+- **Posting:** **Post next** posts the first item on the list that's in your bags and has a price: everything you have of it, at the chosen duration (2, 8 or 24 hours). Herbs, ore, cloth and other commodities go up as one auction. Other items go up as one auction per copy. The line above the buttons shows what's next, the total, and the deposit. Each post waits for the server to confirm it before the next one can go.
+- **One click per auction:** the game only lets an addon post an auction while you're clicking or pressing a key, so no addon can post the whole list from a single click. To post by key, make a macro with `/click LiveAHPricesPostButton` and put it on your action bars or a key binding, then press it once per item.
+- Click the red **x** to remove an item. **Add from bags** then leaves it alone, but Alt-click or drag brings it back.
 
 ## Gold per hour: `/gph`
 

@@ -1277,6 +1277,222 @@ def test_scan():
     assert any("scan API MISSING | AH frame loaded | button shown" in str(line) for line in g.printed.values())
     print("lua: AH scan OK")
 
+
+SELL_STUBS = r"""
+-- Widgets remember their parent (the price box finds its row that way)
+local baseCreate = CreateFrame
+function CreateFrame(kind, name, parent, template)
+  local w = baseCreate(kind, name, parent, template)
+  w.parent = parent
+  w.GetParent = function(self) return self.parent end
+  return w
+end
+Enum.ItemCommodityStatus = { Unknown = 0, Item = 1, Commodity = 2 }
+NUM_BAG_SLOTS = 4
+-- 2447 Peacebloom (commodity) in two stacks; 7777 bracers: two identical copies and one with another
+-- suffix; 5000 soulbound; 8000 junk; 6000 a quest item the AH refuses; 9100 has no price data
+bagItems = { [0] = {
+  { itemID = 2447, stackCount = 20, quality = 1, hyperlink = "item:2447" },
+  { itemID = 7777, stackCount = 1, quality = 2, hyperlink = "item:7777::bear" },
+  { itemID = 5000, stackCount = 1, quality = 1, hyperlink = "item:5000", isBound = true },
+  { itemID = 2447, stackCount = 15, quality = 1, hyperlink = "item:2447" },
+  { itemID = 7777, stackCount = 1, quality = 2, hyperlink = "item:7777::bear" },
+  { itemID = 7777, stackCount = 1, quality = 2, hyperlink = "item:7777::eagle" },
+  { itemID = 8000, stackCount = 3, quality = 0, hyperlink = "item:8000" },
+  { itemID = 6000, stackCount = 1, quality = 1, hyperlink = "item:6000" },
+  { itemID = 9100, stackCount = 1, quality = 1, hyperlink = "item:9100" },
+} }
+function takeSlot(bag, slot) bagItems[bag][slot] = false end
+C_Container = {
+  GetContainerNumSlots = function(bag) return bagItems[bag] and 12 or 0 end,
+  GetContainerItemInfo = function(bag, slot) local b = bagItems[bag]; return b and b[slot] or nil end,
+}
+ItemLocation = { CreateFromBagAndSlot = function(_, bag, slot) return { bag = bag, slot = slot } end }
+commodities = { [2447] = true, [4306] = true }
+local function at(loc) return bagItems[loc.bag][loc.slot] end
+C_AuctionHouse.GetItemCommodityStatus = function(loc) return commodities[at(loc).itemID] and 2 or 1 end
+posts, searches, confirms = {}, {}, {}
+C_AuctionHouse.PostCommodity = function(loc, dur, qty, price) posts[#posts + 1] = { kind = "commodity", slot = loc.slot, dur = dur, qty = qty, price = price } end
+C_AuctionHouse.PostItem = function(loc, dur, qty, bid, price) posts[#posts + 1] = { kind = "item", slot = loc.slot, dur = dur, qty = qty, bid = bid, price = price } end
+C_AuctionHouse.ConfirmPostCommodity = function(loc, dur, qty, price) confirms[#confirms + 1] = qty .. "@" .. price end
+C_AuctionHouse.SendSellSearchQuery = function(key) searches[#searches + 1] = key end
+C_AuctionHouse.MakeItemKey = function(id) return { itemID = id } end
+C_AuctionHouse.GetItemKeyFromItem = function(loc) return { itemID = at(loc).itemID, itemSuffix = loc.slot } end
+C_AuctionHouse.CalculateCommodityDeposit = function(id, dur, qty) return 15 * qty * dur end
+C_AuctionHouse.IsSellItemValid = function(loc) return at(loc).itemID ~= 6000 end
+throttleReady = true
+C_AuctionHouse.IsThrottledMessageSystemReady = function() return throttleReady end
+-- commodity 2447: 10 of the cheapest are yours, so the price to beat is 480
+C_AuctionHouse.GetCommoditySearchResultInfo = function(id, i)
+  return ({ { unitPrice = 450, quantity = 10, numOwnerItems = 10 }, { unitPrice = 480, quantity = 90, numOwnerItems = 0 } })[i]
+end
+vendor = { [4306] = 300 }
+C_Item.GetItemInfo = function(id)
+  local n = itemNames[id]
+  if n then return n, "|cffffffff|Hitem:" .. id .. "::::|h[" .. n .. "]|h|r", 1, 1, 1, "", "", 20, "", 0, vendor[id] or 0 end
+end
+function hooksecurefunc(name, fn) local old = _G[name]; _G[name] = function(...) local r = old(...); fn(...); return r end end
+altDown = false
+function IsAltKeyDown() return altDown end
+function IsControlKeyDown() return false end
+cursor = nil
+function GetCursorInfo() if cursor then return "item", cursor, "item:" .. cursor end end
+function ClearCursor() cursor = nil end
+"""
+
+
+def test_sell():
+    names = {2447: "Peacebloom", 4306: "Silk Cloth", 7777: "Bracers", 8000: "Junk", 6000: "Quest Thing",
+             5000: "Bound Thing", 9100: "Unpriced"}
+    lua, g, ns = load_search_runtime(names, files=("LiveAHPrices.lua", "Scan.lua", "Post.lua"),
+                                     blob="2447:500:600:40:3;4306:200:200:9:2;7777:300000:310000:5:1;"
+                                          "8000:5:5:9:1;6000:100:100:1:1;5000:100:100:1:1",
+                                     extra=SCAN_STUBS + SELL_STUBS)
+    for i, n in names.items():
+        g.itemNames[i] = n
+    fire, Sell = g.fire, ns.Sell
+    last = lambda: g.printed[len(g.printed)]
+    fire("ADDON_LOADED", "LiveAHPrices")
+    fire("PLAYER_LOGIN")
+
+    parse = Sell.ParseMoney
+    assert parse("1g 20s") == 12000 and parse("1g20s5c") == 12005 and parse("1.5") == 15000
+    assert parse("45s") == 4500 and parse(" 75C ") == 75 and parse("") is None
+    assert parse("abc") is False and parse("0") is False and parse("1g 2x") is False
+
+    Sell.PostNext()
+    assert "open the Auction House first" in last() and len(g.posts) == 0
+    fire("AUCTION_HOUSE_SHOW")
+    panel, post = Sell.panel, g.LiveAHPricesPostButton
+    assert panel and panel.shown and Sell.toggle.text == "Hide sell list"
+    assert post.text == "Nothing to post", post.text
+
+    # Add from bags: unbound, not junk, priced, sellable; in bag order
+    assert Sell.AddFromBags() == 2
+    s = g.LiveAHPricesDB.sell
+    assert list(s["items"].values()) == [2447, 7777], list(s["items"].values())
+    assert len(g.searches) == 1 and g.searches[1].itemID == 2447 and g.searches[1].itemSuffix is None
+    rows = panel.rows
+    assert rows[1].itemID == 2447 and rows[1].have.text == "35" and rows[1].box.text == "4s 99c"  # cached min 500 - 1
+    assert post.text == "Post next (2)", post.text
+
+    # the search: undercut the cheapest listing that isn't yours
+    fire("COMMODITY_SEARCH_RESULTS_UPDATED", 2447)
+    assert rows[1].box.text == "4s 79c", rows[1].box.text
+    assert list(rows[1].box.color.values()) == [0.4, 1, 0.4]      # green: suggested
+    g.timers[len(g.timers)]()                                      # next search: the exact bracers in the bags
+    assert len(g.searches) == 2 and g.searches[2].itemID == 7777 and g.searches[2].itemSuffix == 2
+    fire("ITEM_SEARCH_RESULTS_UPDATED", g.searches[2])
+    assert rows[2].box.text == "26g 98s 99c", rows[2].box.text
+    assert "Next: Peacebloom x35 at 0g04s79c = 1g67s65c (deposit 0g15s75c)" in panel.next.text, panel.next.text
+
+    # post 1: all the Peacebloom as one commodity auction; one post at a time
+    post.scripts.OnClick(post)
+    p = g.posts[1]
+    assert (p.kind, p.slot, p.dur, p.qty, p.price) == ("commodity", 1, 3, 35, 479), (p.kind, p.slot, p.qty, p.price)
+    assert post.text == "Posting..."
+    post.scripts.OnClick(post)
+    assert len(g.posts) == 1 and "still waiting" in last()
+    fire("AUCTION_HOUSE_AUCTION_CREATED", 1)
+    assert "posted" in last() and "x35" in last() and Sell.Pending() is None
+    # the bags haven't caught up yet: Peacebloom isn't offered again
+    assert post.text == "Post next (1)", post.text
+    lua.execute("takeSlot(0, 1); takeSlot(0, 4)")
+    fire("BAG_UPDATE_DELAYED")
+    assert rows[1].itemID == 7777 and rows[2].itemID == 2447 and rows[2].have.text == "0"
+
+    # post 2: two identical bracers in one multi-post; the other suffix waits for the next click
+    post.scripts.OnClick(post)
+    p = g.posts[2]
+    assert (p.kind, p.slot, p.qty, p.bid, p.price) == ("item", 2, 2, None, 269899), (p.kind, p.slot, p.qty, p.price)
+    fire("AUCTION_HOUSE_AUCTION_CREATED", 2)
+    assert Sell.Pending() is not None                              # a multi-post isn't done after the first
+    fire("AUCTION_MULTISELL_UPDATE", 1, 2)
+    assert post.text == "Posting 1/2...", post.text
+    fire("AUCTION_MULTISELL_UPDATE", 2, 2)
+    assert Sell.Pending() is None and "x2" in last()
+    lua.execute("takeSlot(0, 2); takeSlot(0, 5)")
+    fire("BAG_UPDATE_DELAYED")
+    post.scripts.OnClick(post)
+    p = g.posts[3]
+    assert (p.kind, p.slot, p.qty) == ("item", 6, 1), (p.slot, p.qty)
+    fire("AUCTION_HOUSE_AUCTION_CREATED", 3)
+    lua.execute("takeSlot(0, 6)")
+    fire("BAG_UPDATE_DELAYED")
+    assert post.text == "Nothing to post"
+
+    # Alt-click adds; the vendor floor beats a too-cheap suggestion; a typed price wins
+    lua.execute("bagItems[0][10] = { itemID = 4306, stackCount = 8, quality = 1, hyperlink = 'item:4306' };"
+                "throttleReady = false")
+    fire("BAG_UPDATE_DELAYED")
+    g.HandleModifiedItemClick("item:4306")
+    assert 4306 not in list(s["items"].values()), "a plain modified click doesn't add"
+    g.altDown = True
+    g.HandleModifiedItemClick("item:4306")
+    g.altDown = False
+    assert list(s["items"].values())[-1] == 4306 and len(g.searches) == 2   # throttled: no search yet
+    row = rows[1]
+    assert row.itemID == 4306 and row.box.text == "3s 16c", row.box.text   # 300 / 0.95, not 200 - 1
+    assert list(row.box.color.values()) == [1, 0.6, 0.2]
+    row.box.SetText(row.box, "1g 2s 3c")
+    row.box.scripts.OnEditFocusLost(row.box)
+    assert s.prices[4306] == 10203 and row.box.text == "1g 2s 3c"
+    row.box.SetText(row.box, "lots")
+    row.box.scripts.OnEditFocusLost(row.box)
+    assert "couldn't read" in last() and s.prices[4306] == 10203
+    lua.execute("throttleReady = true")
+    fire("AUCTION_HOUSE_THROTTLED_SYSTEM_READY")
+    assert len(g.searches) == 3 and g.searches[3].itemID == 4306
+
+    # a server error fails the post and says why
+    post.scripts.OnClick(post)
+    assert g.posts[4].price == 10203 and g.posts[4].qty == 8
+    fire("UI_ERROR_MESSAGE", 0, "Not enough money")
+    assert Sell.Pending() is None and "Silk Cloth: Not enough money" in last()
+    assert "Last post failed" in panel.next.text
+
+    # no answer at all: give up after the timeout
+    post.scripts.OnClick(post)
+    assert Sell.Pending() is not None
+    g.timers[len(g.timers)]()
+    assert Sell.Pending() is None and "no answer from the server" in last()
+
+    # the server warns about the price: the next click confirms it
+    post.scripts.OnClick(post)
+    fire("AUCTION_HOUSE_POST_WARNING")
+    assert post.text == "Confirm post" and "unusual" in last()
+    n = len(g.posts)
+    post.scripts.OnClick(post)
+    assert len(g.posts) == n and g.confirms[1] == "8@10203"
+    fire("AUCTION_HOUSE_AUCTION_CREATED", 9)
+    assert Sell.Pending() is None and "posted" in last()
+
+    # remove: Add from bags leaves it alone afterwards, drag brings it back
+    Sell.Remove(4306)
+    assert s.ignore[4306] and s.prices[4306] is None and 4306 not in list(s["items"].values())
+    assert Sell.AddFromBags() == 0 and "nothing new to add" in last()
+    g.cursor = 4306
+    panel.scripts.OnReceiveDrag(panel)
+    assert g.cursor is None and list(s["items"].values())[-1] == 4306 and not s.ignore[4306]
+
+    # duration button, undercut command, toggle
+    panel.duration.scripts.OnClick(panel.duration)
+    assert s.duration == 1 and panel.duration.text == "Duration: 2h"
+    g.SlashCmdList.LIVEAHPRICESSELL("undercut 5s")
+    assert s.undercut == 500 and "5s" in last()
+    g.SlashCmdList.LIVEAHPRICESSELL("undercut nope")
+    assert "couldn't read" in last() and s.undercut == 500
+    g.SlashCmdList.LIVEAHPRICESSELL("")
+    assert not panel.shown and s.shown is False and Sell.toggle.text == "Sell list"
+    g.SlashCmdList.LIVEAHPRICESSELL("")
+    assert panel.shown and s.shown is True
+    g.SlashCmdList.LIVEAHPRICESSELL("help")
+    assert any("/ahsell undercut" in str(line) for line in g.printed.values())
+    fire("AUCTION_HOUSE_CLOSED")
+    post.scripts.OnClick(post)
+    assert "open the Auction House first" in last()
+    print("lua: sell list OK")
+
 if __name__ == "__main__":
     test_lua(test_python())
     test_empty_live_results()
@@ -1285,4 +1501,5 @@ if __name__ == "__main__":
     bench_search()
     test_gph()
     test_scan()
+    test_sell()
     print("ALL TESTS PASSED")

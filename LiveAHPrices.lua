@@ -322,6 +322,8 @@ local HELP = {
     { "/ahprices status", "where prices come from, plus troubleshooting info" },
     { "/ahprices scan", "scan the whole AH, same as its Scan AH button (AH must be open)" },
     { "/ahs [name or id]", "search prices from anywhere; /ahs alone opens or closes the window" },
+    { "/ahsell", "show or hide the sell list (AH must be open)" },
+    { "/ahsell undercut [amount]", "how much suggested prices undercut the cheapest listing, e.g. 1c or 5s" },
     { "/gph", "show or hide the gold-per-hour tracker" },
     { "/gph reset", "start a new gold-per-hour session" },
     { "/gph pause", "pause or resume the gold-per-hour timer" },
